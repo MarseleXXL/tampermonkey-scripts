@@ -1,17 +1,21 @@
 // ==UserScript==
 // @name         Dropzoner
 // @namespace    aft-move-container-auto-tools-age
-// @version      1.05
+// @version      1.07
 // @author       aolenche
 // @description  Twórz własną listę Drop-Zon i porządkuj je według grup. Sprawdzaj wiek oraz ilość towaru w kontenerach. Przeglądaj historię skanowań.
 // @icon         https://drive-render.corp.amazon.com/view/aolenche@/Icons/Dropzoner.png
 // @match        *://aft-moveapp-dub-dub.dub.proxy.amazon.com/move-container*
 // @match        https://aft-moveapp.eu.aftx.amazonoperations.app/move-container*
 // @match        *://peculiar-inventory-eu.aka.corp.amazon.com/*
+// @match        https://aft-aging-inventory.eu.aftx.amazonoperations.app/*
 // @updateURL    https://raw.githubusercontent.com/MarseleXXL/tampermonkey-scripts/main/Dropzoner.user.js
 // @downloadURL  https://raw.githubusercontent.com/MarseleXXL/tampermonkey-scripts/main/Dropzoner.user.js
 // @run-at       document-start
 // @connect      peculiar-inventory-eu.aka.corp.amazon.com
+// @connect      aft-aging-inventory.eu.aftx.amazonoperations.app
+// @connect      fcresearch-eu.aka.amazon.com
+// @connect      qifcr.eu.aftx.amazonoperations.app
 // @connect      cdn.sheetjs.com
 // @connect      dropzones-iol-sync.dropzones-iol.workers.dev
 // @grant        unsafeWindow
@@ -36,10 +40,16 @@
     var AFT_STEP_SOURCE = 'ScanSourceContainerStep';
     var AFT_STEP_DESTINATION = 'ScanDestinationContainerStep';
     var AFT_STEP_CONTAINER = 'ScanContainerStep';
-    var INVENTORY_API_ORIGIN = 'https://peculiar-inventory-eu.aka.corp.amazon.com';
+    var LEGACY_PECULIAR_HOST = 'peculiar-inventory-eu.aka.corp.amazon.com';
+    var AFTX_PECULIAR_HOST = 'aft-aging-inventory.eu.aftx.amazonoperations.app';
+    var INVENTORY_API_ORIGIN = 'https://' +
+        (window.location.hostname === 'aft-moveapp.eu.aftx.amazonoperations.app' ? AFTX_PECULIAR_HOST : LEGACY_PECULIAR_HOST);
     var INVENTORY_WAREHOUSE_ID = 'WRO1';
     var PECULIAR_CONTAINER_HASH_KEY = 'dropzonerContainer';
     var FC_RESEARCH_RESULTS_URL = 'https://fcresearch-eu.aka.amazon.com/WRO1/results?s=';
+    var FC_RESEARCH_FALLBACK_ORIGIN = 'https://qifcr.eu.aftx.amazonoperations.app';
+    var FC_RESEARCH_FALLBACK_RESULTS_URL = FC_RESEARCH_FALLBACK_ORIGIN + '/WRO1/results?s=';
+    var FC_RESEARCH_PROBE_TIMEOUT_MS = 4000;
     var INVENTORY_REQUEST_TIMEOUT_MS = 10000;
     var CONTAINER_SCAN_QUEUE_FAST_POLL_MS = 100;
     var CONTAINER_SCAN_QUEUE_SLOW_POLL_MS = 750;
@@ -73,6 +83,7 @@
     var SCAN_HISTORY_COLLAPSE_FALLBACK_ROW_HEIGHT = 38;
     var SCAN_GROUPS_MIN_VISIBLE_HEIGHT = 96;
     var EMPTY_CONTAINER_TEXT = 'Brak';
+    var INVENTORY_READ_ERROR_TEXT = 'B\u0142\u0105d odczytu';
     var BASE_AGE_LIMIT_MS = 62 * 60 * 60 * 1000;
     var DAY_SHIFT_START_MINUTES = 6 * 60;
     var NIGHT_SHIFT_START_MINUTES = 17 * 60 + 30;
@@ -106,7 +117,6 @@
 
     var lastErrorCAt = 0;
     var lastConfirmAt = 0;
-    var autoConfirmScanActiveUntil = 0;
     var lastModalSignature = '';
     var modalRetryCount = 0;
     var observerTimer = null;
@@ -1971,17 +1981,17 @@
         totalQuantity = normalizeTotalQuantity(item.totalQuantity);
         status = trimText(item.status) || 'error';
         ageText = ageMilliseconds !== null ? formatContainerAge(ageMilliseconds) : (trimText(item.ageText) || 'Not completed');
-        if (status === 'missing' || (status === 'ready' && ageMilliseconds === null) ||
+        if (status === 'error') {
+            ageText = INVENTORY_READ_ERROR_TEXT;
+            ageMilliseconds = null;
+            totalQuantity = null;
+        } else if (status === 'missing' || (status === 'ready' && ageMilliseconds === null) ||
                 ageText === 'Brak wieku' || ageText === 'Pusty kontener' ||
                 ageText === 'Nie znaleziono' || ageText === 'Not found' || ageText === EMPTY_CONTAINER_TEXT) {
             status = 'missing';
             ageText = EMPTY_CONTAINER_TEXT;
             ageMilliseconds = null;
             totalQuantity = totalQuantity === null ? 0 : totalQuantity;
-        } else if (status === 'error') {
-            ageText = '0';
-            ageMilliseconds = null;
-            totalQuantity = 0;
         }
         return {
             id: trimText(item.id) || ('scan_' + timestamp + '_' + (++scanHistoryEntrySequence)),
@@ -2567,6 +2577,69 @@
         return FC_RESEARCH_RESULTS_URL + encodeURIComponent(trimText(containerId));
     }
 
+    var preferredResearchOrigin = null;
+    var researchOriginVerifiedAt = 0;
+
+    function openFcResearchWithFallback(event, primaryUrl, containerId) {
+        if (event.defaultPrevented || typeof GM_xmlhttpRequest !== 'function') return;
+        var tab = window.open('about:blank', '_blank');
+        if (!tab) return;
+        tab.opener = null;
+        event.preventDefault();
+        var fallbackUrl = FC_RESEARCH_FALLBACK_RESULTS_URL + encodeURIComponent(trimText(containerId));
+        var primaryOrigin = new URL(primaryUrl).origin;
+        var startWithFallback = preferredResearchOrigin === FC_RESEARCH_FALLBACK_ORIGIN;
+        var preferredUrl = startWithFallback ? fallbackUrl : primaryUrl;
+        var alternateUrl = startWithFallback ? primaryUrl : fallbackUrl;
+
+        function navigate(url) {
+            if (!tab.closed) tab.location.replace(url);
+        }
+
+        if (preferredResearchOrigin && Date.now() - researchOriginVerifiedAt < 5 * 60 * 1000) {
+            navigate(preferredUrl);
+            return;
+        }
+
+        function probe(url, useAlternate) {
+            var settled = false;
+            function failed() {
+                if (settled) return;
+                settled = true;
+                if (useAlternate && !tab.closed) probe(alternateUrl, false);
+                else navigate(url);
+            }
+
+            try {
+                GM_xmlhttpRequest({
+                    method: 'GET',
+                    url: url,
+                    timeout: FC_RESEARCH_PROBE_TIMEOUT_MS,
+                    onload: function (response) {
+                        if (settled) return;
+                        var finalOrigin = String(response.finalUrl || url).split('/').slice(0, 3).join('/');
+                        if (response.status < 200 || response.status >= 400 || !response.status ||
+                            (finalOrigin !== primaryOrigin && finalOrigin !== FC_RESEARCH_FALLBACK_ORIGIN)) {
+                            failed();
+                            return;
+                        }
+                        settled = true;
+                        preferredResearchOrigin = finalOrigin;
+                        researchOriginVerifiedAt = Date.now();
+                        navigate(finalOrigin === FC_RESEARCH_FALLBACK_ORIGIN ? fallbackUrl : primaryUrl);
+                    },
+                    onerror: failed,
+                    ontimeout: failed,
+                    onabort: failed
+                });
+            } catch (error) {
+                failed();
+            }
+        }
+
+        probe(preferredUrl, true);
+    }
+
     function createScanHistoryContainerLink(label, title, href, serviceName) {
         var link = document.createElement('a');
         link.className = 'aft-scan-history-container-link aft-scan-history-container-link-' +
@@ -2665,12 +2738,17 @@
             getPeculiarOverviewUrl(normalizedContainerId),
             'peculiar'
         ));
-        links.appendChild(createScanHistoryContainerLink(
+        var researchUrl = getFcResearchContainerUrl(normalizedContainerId);
+        var researchLink = createScanHistoryContainerLink(
             'F',
             'Otw\u00f3rz kontener w FCResearch',
-            getFcResearchContainerUrl(normalizedContainerId),
+            researchUrl,
             'fcresearch'
-        ));
+        );
+        researchLink.addEventListener('click', function (event) {
+            openFcResearchWithFallback(event, researchUrl, normalizedContainerId);
+        });
+        links.appendChild(researchLink);
         cell.appendChild(value);
         cell.appendChild(links);
         row.appendChild(cell);
@@ -2829,8 +2907,6 @@
         if (entry.status === 'ready') {
             row.classList.add(isScanHistoryEntryOverAgeLimit(entry) ?
                 'aft-scan-history-age-overdue' : 'aft-scan-history-age-safe');
-        } else if (entry.status === 'error') {
-            row.classList.add('aft-scan-history-age-zero');
         }
         row.setAttribute('data-scan-history-id', entry.id);
         appendScanHistoryCell(row, 'aft-scan-history-time', formatScanHistoryTime(entry.scannedAt));
@@ -2842,7 +2918,8 @@
             row.classList.add(quantityText > 0 ?
                 'aft-scan-history-quantity-positive' : 'aft-scan-history-quantity-zero');
         }
-        appendScanHistoryCell(row, 'aft-scan-history-quantity', quantityText === null ? '--' : String(quantityText));
+        appendScanHistoryCell(row, 'aft-scan-history-quantity',
+            entry.status === 'error' ? '\u2014' : quantityText === null ? '--' : String(quantityText));
         return row;
     }
 
@@ -3074,9 +3151,9 @@
             quantityNumber = getScanHistoryEntryQuantity(entry);
             quantityText = String(quantityNumber);
         } else if (entry.status === 'error') {
-            ageText = '0';
-            quantityText = '0';
-            quantityNumber = 0;
+            ageText = INVENTORY_READ_ERROR_TEXT;
+            quantityText = '\u2014';
+            quantityNumber = null;
         } else {
             ageText = '--';
             quantityText = '--';
@@ -3097,8 +3174,6 @@
         className = 'aft-latest-age-box aft-latest-age-' + entry.status;
         if (entry.status === 'ready') {
             className += isScanHistoryEntryOverAgeLimit(entry) ? ' aft-latest-age-overdue' : ' aft-latest-age-safe';
-        } else if (entry.status === 'error') {
-            className += ' aft-latest-age-zero';
         }
         if (ageBox.className !== className) {
             ageBox.className = className;
@@ -3439,9 +3514,9 @@
                 entry.totalQuantity = 0;
             }
         } else if (status === 'error') {
-            entry.ageText = '0';
+            entry.ageText = INVENTORY_READ_ERROR_TEXT;
             entry.ageMilliseconds = null;
-            entry.totalQuantity = 0;
+            entry.totalQuantity = null;
         } else {
             entry.ageText = ageText;
             entry.ageMilliseconds = ageMilliseconds === undefined ? null : ageMilliseconds;
@@ -3482,6 +3557,10 @@
             updateScanHistoryEntry(entryId, status, ageText, ageMilliseconds, totalQuantity);
         }
 
+        function fail() {
+            complete('error', INVENTORY_READ_ERROR_TEXT, null, null);
+        }
+
         if (!entry || entry.status !== 'loading') {
             delete inventoryAgeRequestStates[entryId];
             return;
@@ -3495,7 +3574,7 @@
         }
 
         if (typeof GM_xmlhttpRequest !== 'function') {
-            complete('error', '0', null, 0);
+            fail();
             return;
         }
 
@@ -3516,36 +3595,38 @@
                 var record;
                 try {
                     if (!response || response.status < 200 || response.status >= 300) {
-                        complete('error', '0', null, 0);
+                        fail();
                         return;
                     }
                     data = parseInventoryResponse(response);
-                    if (!data || data.present !== true || !data.containerRecord) {
+                    if (!data || typeof data.present !== 'boolean') {
+                        fail();
+                        return;
+                    }
+                    if (!data.present || !data.containerRecord) {
                         complete('missing', EMPTY_CONTAINER_TEXT);
                         return;
                     }
                     record = data.containerRecord;
-                    if (!isFinite(Number(record.oldestInventoryAgeMills)) ||
-                            Number(record.oldestInventoryAgeMills) < 0) {
+                    var rawAge = record.oldestInventoryAgeMills;
+                    if (rawAge === null || rawAge === undefined ||
+                            (typeof rawAge === 'string' && !rawAge.trim()) ||
+                            !isFinite(Number(rawAge)) || Number(rawAge) < 0) {
                         complete('missing', EMPTY_CONTAINER_TEXT, null, record.totalQuantity);
                         return;
                     }
                     complete(
                         'ready',
-                        formatContainerAge(record.oldestInventoryAgeMills),
-                        Number(record.oldestInventoryAgeMills),
+                        formatContainerAge(rawAge),
+                        Number(rawAge),
                         record.totalQuantity
                     );
                 } catch (e) {
-                    complete('error', '0', null, 0);
+                    fail();
                 }
             },
-            onerror: function () {
-                complete('error', '0', null, 0);
-            },
-            ontimeout: function () {
-                complete('error', '0', null, 0);
-            }
+            onerror: fail,
+            ontimeout: fail
         });
     }
 
@@ -10711,20 +10792,14 @@ html.aft-auto-dropzone-dark.aft-compact-move-layout #aft-profile-loading-overlay
                         if (response && response.success === true) {
                             triggerScanSuccessPulse(boxId);
                         } else if (response && response.success === false) {
-                            if (boxId === 'scan-container' && now() < autoConfirmScanActiveUntil) {
-                                triggerScanSuccessPulse(boxId);
-                            } else {
-                                errorTriggered = true;
-                                triggerScanErrorPulse(boxId);
-                            }
+                            errorTriggered = true;
+                            triggerScanErrorPulse(boxId);
                         }
                     });
                 }
                 if (result && typeof result.fail === 'function') {
                     result.fail(function () {
-                        if (boxId === 'scan-container' && now() < autoConfirmScanActiveUntil) {
-                            triggerScanSuccessPulse(boxId);
-                        } else if (!errorTriggered) {
+                        if (!errorTriggered) {
                             triggerScanErrorPulse(boxId);
                         }
                     });
@@ -10740,7 +10815,6 @@ html.aft-auto-dropzone-dark.aft-compact-move-layout #aft-profile-loading-overlay
 
     function installAftScanSuccessHooks() {
         installAftStepSuccessHook(AFT_STEP_DESTINATION, 'scan-destination-container');
-        installAftStepSuccessHook(AFT_STEP_CONTAINER, 'scan-container');
     }
 
     function updateCompactScanInstructions() {
@@ -15862,8 +15936,6 @@ html.aft-auto-dropzone-dark.aft-compact-move-layout #aft-profile-loading-overlay
     }
 
     function submitConfirm(container) {
-        autoConfirmScanActiveUntil = now() + 2600;
-        triggerScanSuccessPulse('scan-container');
         scanDirect(container);
     }
 
@@ -16364,8 +16436,8 @@ html.aft-auto-dropzone-dark.aft-compact-move-layout #aft-profile-loading-overlay
 
     function isPeculiarInventoryPage() {
         try {
-            return String(window.location && window.location.hostname || '').toLowerCase() ===
-                'peculiar-inventory-eu.aka.corp.amazon.com';
+            var hostname = String(window.location && window.location.hostname || '').toLowerCase();
+            return hostname === LEGACY_PECULIAR_HOST || hostname === AFTX_PECULIAR_HOST;
         } catch (e) {
             return false;
         }
