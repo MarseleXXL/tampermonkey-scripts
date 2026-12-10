@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Quick edit item
 // @namespace    quick-edit-item
-// @version      1.05
-// @description  Changes FCResearch inventory items to Sellable, Defective, Pending Research or Pending Repair.
+// @version      1.06
+// @description  Changes FCResearch inventory items to Sellable, Defective or Pending Research.
 // @description:pl Zmienia pozycje Inwentarza FCResearch na Sellable, Defective lub Pending Research.
 // @author       aolenche
 // @updateURL    https://raw.githubusercontent.com/MarseleXXL/tampermonkey-scripts/main/Quick-edit-item.user.js
@@ -20,12 +20,17 @@
 // @noframes
 // @grant        unsafeWindow
 // @run-at       document-idle
+// @include      https://qifcr.eu.aftx.amazonoperations.app/WRO1/results?s=*
+// @include      https://qt.eu.aftx.amazonoperations.app/app/edititems*
+// @connect      qt.eu.aftx.amazonoperations.app
 // ==/UserScript==
 
 (function () {
     'use strict';
-
-    const AFT_ORIGIN = 'https://aft-qt-eu.aka.amazon.com';
+    const AFT_LEGACY_ORIGIN = 'https://aft-qt-eu.aka.amazon.com';
+    const AFT_FALLBACK_ORIGIN = 'https://qt.eu.aftx.amazonoperations.app';
+    let AFT_ORIGIN = AFT_LEGACY_ORIGIN;
+    let aftWorkflowOrigin = null;
     const AFT_APP_PATH = '/app/edititems?experience=Desktop';
     const REQUEST_TIMEOUT_MS = 20000;
     const WORKFLOW_TIMEOUT_MS = 45000;
@@ -54,6 +59,7 @@
         actionRepair: 'qei-action-repair',
         actionDefective: 'qei-action-defective',
         actionSellable: 'qei-action-sellable',
+        actionCustomerDamage: 'qei-action-customer-damage',
         menuToggle: 'qei-menu-toggle',
         menuToggleIcon: 'qei-menu-toggle-icon',
         menuPanel: 'qei-menu-panel',
@@ -71,6 +77,17 @@
         },
     ];
     const ACTIONS = {
+        customerDamage: {
+            workflowMode: 'Każdy',
+            targetField: 'disposition',
+            targetValue: 'CUST_DAMAGED',
+            targetAliases: ['CUSTOMER_DAMAGE'],
+            resultConsumer: 'UNOWNED',
+            options: [
+                { value: 'UNSELLABLE', visibleLabel: 'Nie nadaje się do sprzedaży', englishLabel: 'Unsellable' },
+                { value: 'CUSTOMER_DAMAGE', visibleLabel: 'Uszkodzenie przez klienta', englishLabel: 'Customer Damage' },
+            ],
+        },
         sellable: {
             workflowMode: 'Każdy',
             targetField: 'disposition',
@@ -132,6 +149,7 @@
             mode: 'Tryb',
             skuPending: 'Tryb Sku nie jest dostępny dla Pending.',
             skuSellable: 'Sellable jest dostępne tylko w trybie Każdy.',
+            skuCustomerDamage: 'Customer Damage jest dostępne tylko w trybie Każdy.',
             checkingAsins: 'Sprawdzanie ASIN-ów w Inwentarzu.',
             skuSameAsin: 'Tryb Sku wymaga tego samego ASIN-u dla wszystkich pozycji Inwentarza.',
             chooseOptions: 'Wybierz wszystkie opcje przed uruchomieniem.',
@@ -150,6 +168,7 @@
             mode: 'Mode',
             skuPending: 'Sku is not available for Pending.',
             skuSellable: 'Sellable is available only in Każdy mode.',
+            skuCustomerDamage: 'Customer Damage is available only in Każdy mode.',
             checkingAsins: 'Checking inventory ASINs.',
             skuSameAsin: 'Sku requires the same ASIN for all inventory items.',
             chooseOptions: 'Select all options before starting.',
@@ -447,13 +466,25 @@
         const style = document.createElement('style');
         style.id = IDS.style;
         style.textContent = `
+            .qei-header-row {
+                display: flex;
+                align-items: flex-start;
+                min-width: 0;
+            }
+            .qei-header-row > .section-title,
+            .qei-header-row > .help {
+                flex: 0 0 auto;
+            }
             .qei-toolbar {
                 position: relative;
                 display: inline-flex;
-                align-items: center;
+                flex-direction: column;
+                align-items: stretch;
                 box-sizing: border-box;
-                height: 32px;
-                max-height: 32px;
+                min-height: 32px;
+                flex: 0 1 auto;
+                max-width: 100%;
+                min-width: 0;
                 margin-left: 14px;
                 padding-left: 10px;
                 overflow: hidden;
@@ -482,6 +513,7 @@
                 align-items: center;
                 gap: 7px;
                 flex: 0 0 auto;
+                align-self: flex-start;
                 box-sizing: border-box;
                 height: 30px;
                 margin: 0;
@@ -512,30 +544,35 @@
                 text-align: center;
             }
             #${IDS.menuPanel} {
-                display: inline-block;
+                display: grid;
+                grid-template-rows: 1fr;
                 align-self: stretch;
-                max-width: calc(100vw - 275px);
+                min-width: 0;
+                max-width: 100%;
                 overflow: hidden;
+                margin-top: 8px;
                 opacity: 1;
-                transition: max-width 220ms ease, opacity 160ms ease;
+                transition: grid-template-rows 220ms ease, margin-top 220ms ease, opacity 160ms ease;
             }
             .qei-menu-content {
-                display: inline-flex;
+                display: flex;
+                flex-wrap: wrap;
                 align-items: center;
                 gap: 10px;
-                height: 100%;
-                min-width: max-content;
-                padding-left: 10px;
-                transform: translateX(0);
+                min-width: 0;
+                min-height: 0;
+                overflow: hidden;
+                transform: translateY(0);
                 transition: transform 220ms ease;
             }
             .qei-toolbar.qei-collapsed #${IDS.menuPanel} {
-                max-width: 0;
+                grid-template-rows: 0fr;
+                margin-top: 0;
                 opacity: 0;
                 pointer-events: none;
             }
             .qei-toolbar.qei-collapsed .qei-menu-content {
-                transform: translateX(-24px);
+                transform: translateY(-12px);
             }
             @media (prefers-reduced-motion: reduce) {
                 #${IDS.menuPanel},
@@ -545,13 +582,16 @@
             }
             .qei-capsule {
                 display: inline-flex;
+                flex-wrap: wrap;
+                max-width: 100%;
+                min-width: 0;
                 align-items: stretch;
                 border: 1px solid currentColor;
                 border-radius: 4px;
                 overflow: hidden;
             }
             .qei-capsule .qei-cap-btn {
-                padding: 4px 12px;
+                padding: 3px 12px;
                 font-size: 12px;
                 line-height: 1.3;
                 cursor: pointer;
@@ -603,7 +643,7 @@
             #${IDS.startButtonWrapper} {
                 display: inline-flex;
                 align-items: center;
-                padding: 4px 14px;
+                padding: 3px 14px;
                 font-size: 12px;
                 font-weight: 700;
                 line-height: 1.3;
@@ -672,6 +712,7 @@
 
     function isSkuBlocked() {
         return actionMode === 'pending' || actionMode === 'repair' || actionMode === 'sellable' ||
+            actionMode === 'customerDamage' ||
             skuAvailability !== 'available';
     }
 
@@ -685,6 +726,8 @@
         sku.setAttribute('aria-disabled', String(blocked));
         sku.title = actionMode === 'pending' || actionMode === 'repair'
             ? UI.skuPending
+            : actionMode === 'customerDamage'
+                ? UI.skuCustomerDamage
             : actionMode === 'sellable'
                 ? UI.skuSellable
             : skuAvailability === 'checking'
@@ -705,8 +748,9 @@
     }
 
     function isConsumerAvailableForWorkMode(consumer, selectedWorkMode) {
-        return selectedWorkMode !== 'sku' ||
-            normalizeValue(consumer) !== 'REVERSE_LOGISTICS';
+        const consumerCode = normalizeValue(consumer);
+        return consumerCode !== 'CUSTOMER_SHIPMENT' &&
+            (selectedWorkMode !== 'sku' || consumerCode !== 'REVERSE_LOGISTICS');
     }
 
     async function refreshSkuAvailability(restoreSavedSku = false) {
@@ -736,7 +780,8 @@
             setSourceMode('all');
         }
         skuAvailability = available ? 'available' : 'unavailable';
-        if (!available || actionMode === 'pending' || actionMode === 'repair' || actionMode === 'sellable') {
+        if (!available || actionMode === 'pending' || actionMode === 'repair' ||
+            actionMode === 'sellable' || actionMode === 'customerDamage') {
             applyWorkMode('kazdy');
         } else if (restoreSavedSku && !workMode) {
             applyWorkMode('sku');
@@ -745,7 +790,8 @@
         if (workMode !== previousWorkMode) {
             refreshInitialCounters();
         }
-        return available && actionMode !== 'pending' && actionMode !== 'repair' && actionMode !== 'sellable';
+        return available && actionMode !== 'pending' && actionMode !== 'repair' &&
+            actionMode !== 'sellable' && actionMode !== 'customerDamage';
     }
 
     function setEditMenuExpanded(expanded) {
@@ -759,7 +805,7 @@
         toolbar.classList.toggle('qei-collapsed', !expanded);
         toggle.setAttribute('aria-expanded', String(expanded));
         panel.setAttribute('aria-hidden', String(!expanded));
-        icon.textContent = expanded ? '‹' : '›';
+        icon.textContent = expanded ? '⌃' : '⌄';
     }
 
     function toggleEditMenu() {
@@ -806,6 +852,7 @@
 
         const menuPanel = document.createElement('span');
         menuPanel.id = IDS.menuPanel;
+        menuPanel.tabIndex = 0;
         const menuContent = document.createElement('span');
         menuContent.className = 'qei-menu-content';
 
@@ -832,7 +879,12 @@
         actRepair.className = 'qei-cap-btn';
         actRepair.textContent = 'Pending Repair';
         actRepair.addEventListener('click', () => setActionMode('repair'));
-        actionCapsule.append(actSellable, actDefective, actPending, actRepair);
+        const actCustomerDamage = document.createElement('span');
+        actCustomerDamage.id = IDS.actionCustomerDamage;
+        actCustomerDamage.className = 'qei-cap-btn';
+        actCustomerDamage.textContent = 'Customer Damage';
+        actCustomerDamage.addEventListener('click', () => setActionMode('customerDamage'));
+        actionCapsule.append(actSellable, actDefective, actCustomerDamage, actPending, actRepair);
 
         const sourceCapsule = document.createElement('span');
         sourceCapsule.id = IDS.sourceCapsule;
@@ -908,6 +960,7 @@
         toolbar.append(menuToggle, menuPanel);
 
         insertAfter.insertAdjacentElement('afterend', toolbar);
+        toolbar.parentElement.classList.add('qei-header-row');
         setEditMenuExpanded(GM_getValue('qei_menuExpanded', false));
 
         const savedSource = readStoredMode(
@@ -916,7 +969,7 @@
         );
         const savedAction = readStoredMode(
             'qei_actionMode',
-            ['pending', 'repair', 'defective', 'sellable']
+            ['pending', 'repair', 'defective', 'sellable', 'customerDamage']
         );
         const savedWork = readStoredMode(
             'qei_workMode',
@@ -969,6 +1022,8 @@
             setStatus(
                 actionMode === 'pending' || actionMode === 'repair'
                     ? UI.skuPending
+                    : actionMode === 'customerDamage'
+                        ? UI.skuCustomerDamage
                     : actionMode === 'sellable'
                         ? UI.skuSellable
                     : skuAvailability === 'checking'
@@ -990,6 +1045,10 @@
         clearActionConfirmation();
         setStatus('');
         actionMode = mode;
+        const customerDamage = document.getElementById(IDS.actionCustomerDamage);
+        if (customerDamage) {
+            customerDamage.classList.toggle('qei-active', mode === 'customerDamage');
+        }
         const pending = document.getElementById(IDS.actionPending);
         const repair = document.getElementById(IDS.actionRepair);
         if (repair) {
@@ -1005,7 +1064,7 @@
             defective.classList.toggle('qei-active', mode === 'defective');
         }
         GM_setValue('qei_actionMode', mode);
-        if (mode === 'pending' || mode === 'repair' || mode === 'sellable') {
+        if (mode === 'pending' || mode === 'repair' || mode === 'sellable' || mode === 'customerDamage') {
             applyWorkMode('kazdy');
         }
         updateSkuControlState();
@@ -1028,6 +1087,8 @@
             actionKey = 'pendingResearch';
         } else if (actionMode === 'repair') {
             actionKey = 'pendingRepair';
+        } else if (actionMode === 'customerDamage') {
+            actionKey = 'customerDamage';
         } else if (actionMode === 'sellable') {
             actionKey = 'sellable';
         } else {
@@ -1233,6 +1294,8 @@
                 ? 'pendingResearch'
                 : selectedActionMode === 'repair'
                     ? 'pendingRepair'
+                : selectedActionMode === 'customerDamage'
+                    ? 'customerDamage'
                 : selectedActionMode === 'sellable'
                     ? 'sellable'
                     : 'defective';
@@ -1360,6 +1423,8 @@
             container: 'inventory-container',
             asin: 'inventory-asin',
             fnSku: 'inventory-fnSku',
+            fcSku: 'inventory-fcSku',
+            reference: 'inventory-consumer-id',
             lpn: 'inventory-lpn',
             disposition: 'inventory-disposition',
             consumer: 'inventory-consumer',
@@ -1427,6 +1492,8 @@
                 asin,
                 lpn,
                 fnSku,
+                fcSku: readLinkedCellValue(cells[indexes.fcSku]),
+                reference: readLinkedCellValue(cells[indexes.reference]),
                 consumer,
                 disposition,
                 consumerText,
@@ -1472,7 +1539,8 @@
                 ? consumer
                 : disposition;
             const needsChange = matchesSource && matchesConsumer &&
-                currentTargetValue !== action.targetValue;
+                currentTargetValue !== action.targetValue &&
+                !(action.targetAliases || []).includes(currentTargetValue);
 
             if (!container || !identifier || !needsChange) {
                 continue;
@@ -1488,6 +1556,8 @@
                     identifierType: lpn ? 'LPN' : 'FNSku',
                     lpn,
                     fnSku,
+                    fcSku: entry.fcSku,
+                    reference: entry.reference,
                     previousTargetText: action.targetField === 'consumer'
                         ? consumerText || UI.empty
                         : dispositionText || UI.empty,
@@ -1537,7 +1607,25 @@
         return Array.from(groups.values());
     }
 
-    function gmRequest({ method, path, body, allowDuringStop = false }) {
+    async function gmRequest(options) {
+        const origin = aftWorkflowOrigin || AFT_ORIGIN;
+        if (options.method === 'POST') aftWorkflowOrigin = origin;
+        try {
+            return await gmRequestAtOrigin(options, origin);
+        } catch (error) {
+            if (options.method !== 'GET' || aftWorkflowOrigin ||
+                isStopRequestedError(error) || (stopRequested && !options.allowDuringStop)) {
+                throw error;
+            }
+            const alternate = origin === AFT_LEGACY_ORIGIN ? AFT_FALLBACK_ORIGIN : AFT_LEGACY_ORIGIN;
+            return gmRequestAtOrigin(options, alternate);
+        }
+    }
+
+    function gmRequestAtOrigin(
+        { method, path, body, parse, allowDuringStop = false },
+        origin
+    ) {
         return new Promise((resolve, reject) => {
             if (stopRequested && !allowDuringStop) {
                 reject(new StopRequestedError());
@@ -1559,7 +1647,7 @@
 
             request = GM_xmlhttpRequest({
                 method,
-                url: `${AFT_ORIGIN}${path}`,
+                url: `${origin}${path}`,
                 data: body === undefined ? undefined : JSON.stringify(body),
                 headers: body === undefined
                     ? {
@@ -1597,7 +1685,19 @@
                         return;
                     }
 
-                    finish(resolve, response.responseText || '');
+                    const text = response.responseText || '';
+                    try {
+                        const finalOrigin = new URL(response.finalUrl || origin).origin;
+                        if ((finalOrigin !== AFT_LEGACY_ORIGIN && finalOrigin !== AFT_FALLBACK_ORIGIN) ||
+                            (aftWorkflowOrigin && finalOrigin !== aftWorkflowOrigin)) {
+                            throw new Error('EditItemsApp redirected to an unexpected domain.');
+                        }
+                        const value = parse ? parse(text) : text;
+                        if (method === 'GET') AFT_ORIGIN = finalOrigin;
+                        finish(resolve, value);
+                    } catch (error) {
+                        finish(reject, error);
+                    }
                 },
                 ontimeout() {
                     finish(reject, new WorkflowError(
@@ -1713,12 +1813,12 @@
 
     async function loadWorkflowPage(options = {}) {
         workflowPageRequestId += 1;
-        const html = await gmRequest({
+        const page = await gmRequest({
             method: 'GET',
             path: `${AFT_APP_PATH}&_qei=${Date.now()}-${workflowPageRequestId}`,
+            parse: parseWorkflowPage,
             allowDuringStop: Boolean(options.allowDuringStop),
         });
-        const page = parseWorkflowPage(html);
         activeWorkflowState = page.state;
         return page;
     }
@@ -1819,6 +1919,7 @@
                 allowDuringStop: Boolean(options.allowDuringStop),
             }
         );
+        aftWorkflowOrigin = null;
         if (activeWorkflowState?.objectId === state.objectId) {
             activeWorkflowState = null;
         }
@@ -2071,13 +2172,17 @@
         const options = Array.from(page.document.querySelectorAll(
             'input[type="radio"][name="options"]'
         ));
-        let option = options.find(
+        const hasCustomerShipment = options.some((element) =>
+            normalizeValue(element.value) === 'CUSTOMER_SHIPMENT'
+        );
+        const skipCombinedSource = selectedSourceMode === 'all' && hasCustomerShipment;
+        let option = !skipCombinedSource && options.find(
             (element) =>
                 normalizeValue(element.value) === targetValue &&
                 !excludedOptions.has(normalizeValue(element.value))
         );
 
-        if (!option && selectedSourceMode === 'all') {
+        if (!option && selectedSourceMode === 'all' && !skipCombinedSource) {
             option = options.find((element) => {
                 const text = normalizeValue(
                     element.closest('label')?.textContent
@@ -2093,7 +2198,13 @@
         let quantity = readWorkflowOptionQuantity(option);
 
         if (!option && selectedSourceMode === 'all') {
-            const sources = options.map((element) => ({
+            const sources = options.filter((element) => {
+                const value = normalizeValue(element.value);
+                const label = normalizeValue(element.closest('label')?.textContent);
+                return value !== 'CUSTOMER_SHIPMENT' &&
+                    (!skipCombinedSource || (value !== 'ALL' &&
+                        !label.includes('WYBIERZ_WSZYSTKIE') && !label.includes('SELECT_ALL')));
+            }).map((element) => ({
                 element,
                 quantity: readWorkflowOptionQuantity(element),
             }));
@@ -2421,6 +2532,32 @@
 
         for (const expectedOption of action.options) {
             page = await loadWorkflowPage();
+            if (/^(Wybierz produkt|Select (?:a )?product|Choose (?:a )?product)$/i.test(page.heading || '')) {
+                const matches = Array.from(page.document.querySelectorAll(
+                    'input[type="radio"][name="options"]'
+                )).filter((option) => {
+                    const fields = new Map();
+                    for (const label of option.closest('label').querySelectorAll('dt')) {
+                        fields.set(compactText(label.textContent).replace(/:$/, ''),
+                            compactText(label.nextElementSibling?.textContent));
+                    }
+                    const read = (...names) => names.map((name) => fields.get(name))
+                        .find((value) => value !== undefined);
+                    return Boolean(item.reference && item.fcSku) &&
+                        read('FCSku', 'FcSku', 'FCSKU') === item.fcSku &&
+                        read('Właściciel', 'Owner') === item.previousConsumerText &&
+                        read('ID właściciela', 'Owner ID', 'Owner Id') === item.reference &&
+                        read('Dyspozycja', 'Disposition') === item.previousDispositionText;
+                });
+                if (matches.length !== 1) {
+                    throw new WorkflowError(uiMessage(
+                        'Nie znaleziono jednoznacznego produktu dla właściciela i referencji.',
+                        'No unique product matches the owner and reference.'
+                    ), { code: 'QEI-E308' });
+                }
+                await sendAction(state, 'Input', matches[0].value);
+                page = await loadWorkflowPage();
+            }
             const selectedOption = findWorkflowOption(
                 page,
                 expectedOption
@@ -3127,4 +3264,3 @@
     }
     ensureControls();
 })();
-
