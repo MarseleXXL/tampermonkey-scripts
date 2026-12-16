@@ -1,11 +1,12 @@
 // ==UserScript==
 // @name         Badge photos
 // @namespace    http://tampermonkey.net/
-// @version      1.02
+// @version      1.03
 // @author       aolenche
 // @description  Replaces the employee QR code with the employee badge photo in FCResearch.
 // @match        *://fcresearch-eu.aka.amazon.com/*
 // @match        *://qi-fcresearch-eu.corp.amazon.com/*
+// @match        https://qifcr.eu.aftx.amazonoperations.app/*
 // @icon         https://drive-render.corp.amazon.com/view/aolenche@/Icons/Badge_photos.png
 // @updateURL    https://raw.githubusercontent.com/MarseleXXL/tampermonkey-scripts/main/Badge-photos.user.js
 // @downloadURL  https://raw.githubusercontent.com/MarseleXXL/tampermonkey-scripts/main/Badge-photos.user.js
