@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Badge photos
 // @namespace    http://tampermonkey.net/
-// @version      1.03
+// @version      1.04
 // @author       aolenche
 // @description  Replaces the employee QR code with the employee badge photo in FCResearch.
 // @match        *://fcresearch-eu.aka.amazon.com/*
@@ -27,6 +27,9 @@
         ['table-container-history', 'container-history-moved-by']
     ]);
     const HISTORY_SELECTOR = '#table-inventory-history, #table-container-history';
+    const PREVIEW_SIZE = 152;
+    const CURSOR_GAP = 45;
+    const VIEWPORT_MARGIN = 8;
     const pendingSections = new Set();
     const photoCache = new Map();
     let flushScheduled = false;
@@ -36,6 +39,7 @@
     let previewHost = null;
     let previewImage = null;
     let previewStatus = null;
+    let previewPointer = null;
 
     function getHistoryLogin(node) {
         const link = node?.closest?.('a[href]');
@@ -59,6 +63,7 @@
     function hidePreview() {
         activeLink = null;
         activeLogin = '';
+        previewPointer = null;
         if (previewHost) previewHost.style.display = 'none';
     }
 
@@ -149,8 +154,8 @@
             all: initial;
             position: fixed;
             display: none;
-            width: 96px;
-            height: 112px;
+            width: ${PREVIEW_SIZE}px;
+            height: ${PREVIEW_SIZE}px;
             z-index: 2147483647;
             pointer-events: none;
         `;
@@ -160,9 +165,8 @@
         style.textContent = `
             .card {
                 box-sizing: border-box;
-                width: 96px;
-                height: 112px;
-                padding: 4px;
+                width: 100%;
+                height: 100%;
                 overflow: hidden;
                 border: 1px solid #4b5563;
                 border-radius: 6px;
@@ -200,26 +204,28 @@
         document.body.append(previewHost);
     }
 
-    function positionPreview() {
-        const rect = activeLink.getBoundingClientRect();
-        const width = 96;
-        const height = 112;
-        const gap = 8;
-        const viewportWidth = document.documentElement.clientWidth;
-        const viewportHeight = document.documentElement.clientHeight;
-        let left = rect.right + gap;
-
-        if (left + width > viewportWidth - gap) {
-            left = rect.left - width - gap;
-        }
-
-        left = Math.max(gap, Math.min(left, viewportWidth - width - gap));
-        const top = Math.max(gap, Math.min(rect.top, viewportHeight - height - gap));
+    function positionPreview(pointer) {
+        previewPointer = pointer;
+        const anchor = pointer ? null : activeLink.getBoundingClientRect();
+        const x = pointer?.clientX ?? anchor.left;
+        const y = pointer?.clientY ?? anchor.top;
+        const margin = VIEWPORT_MARGIN;
+        const productPreview = document.getElementById('triglav-photo-preview');
+        const productWidth = productPreview?.offsetWidth || PREVIEW_SIZE;
+        const productHeight = productPreview?.offsetHeight || PREVIEW_SIZE;
+        const productLeft = Math.max(margin, Math.min(x + CURSOR_GAP, window.innerWidth - PREVIEW_SIZE - margin));
+        const rightLimit = Math.min(x, productLeft - margin);
+        const left = Math.max(margin, Math.min(x - CURSOR_GAP, rightLimit) - productWidth);
+        const width = Math.min(productWidth, Math.max(0, rightLimit - left));
+        const top = Math.max(margin, Math.min(y + CURSOR_GAP, window.innerHeight - PREVIEW_SIZE - margin));
         previewHost.style.left = `${left}px`;
         previewHost.style.top = `${top}px`;
+        previewHost.style.width = `${width}px`;
+        previewHost.style.height = `${productHeight}px`;
+        previewHost.style.visibility = width > 1 ? 'visible' : 'hidden';
     }
 
-    function showPreview() {
+    function showPreview(pointer) {
         const employee = getHistoryLogin(activeLink);
         if (!activeLink?.isConnected || employee?.login !== activeLogin || !document.body) {
             hidePreview();
@@ -232,19 +238,28 @@
         previewImage = entry.image;
         previewStatus.parentElement.append(entry.image);
         renderCachedPhoto(entry);
-        positionPreview();
+        positionPreview(pointer);
         previewHost.style.display = 'block';
     }
 
     function startPreview(event) {
         const employee = getHistoryLogin(event.target);
         if (!employee) return;
-        if (activeLink === employee.link && activeLogin === employee.login) return;
+        const pointer = event.type === 'mouseover' ? event : null;
+        if (activeLink === employee.link && activeLogin === employee.login) {
+            if (pointer) positionPreview(pointer);
+            return;
+        }
 
         hidePreview();
         activeLink = employee.link;
         activeLogin = employee.login;
-        showPreview();
+        showPreview(pointer);
+        if (pointer) {
+            requestAnimationFrame(() => {
+                if (activeLink === employee.link && previewPointer) positionPreview(previewPointer);
+            });
+        }
     }
 
     function leavePreview(event) {
@@ -254,6 +269,9 @@
     }
 
     document.addEventListener('mouseover', startPreview);
+    document.addEventListener('mousemove', event => {
+        if (activeLink?.contains(event.target)) positionPreview(event);
+    });
     document.addEventListener('mouseout', leavePreview);
     document.addEventListener('focusin', startPreview);
     document.addEventListener('focusout', leavePreview);
