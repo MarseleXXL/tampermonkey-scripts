@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Dropzoner
 // @namespace    aft-move-container-auto-tools-age
-// @version      1.07
+// @version      1.08
 // @author       aolenche
 // @description  Twórz własną listę Drop-Zon i porządkuj je według grup. Sprawdzaj wiek oraz ilość towaru w kontenerach. Przeglądaj historię skanowań.
 // @icon         https://drive-render.corp.amazon.com/view/aolenche@/Icons/Dropzoner.png
@@ -67,6 +67,7 @@
     var STORAGE_KEY_DARK_MODE = 'aft_move_container_auto_dropzone_dark_mode_v1';
     var STORAGE_KEY_AGE_ALARM_VOLUME = 'aft_move_container_age_alarm_volume_v1';
     var STORAGE_KEY_AGE_ALARM_LAST_VOLUME = 'aft_move_container_age_alarm_last_volume_v1';
+    var STORAGE_KEY_ADVANCED_AGE_LOOKUP = 'aft_move_container_advanced_age_lookup_v1';
     var STORAGE_KEY_SCAN_SOUND_IOL = 'aft_move_container_scan_sound_iol_v1';
     var STORAGE_KEY_SCAN_SOUND_SAFE = 'aft_move_container_scan_sound_safe_v1';
     var STORAGE_KEY_SCAN_SOUND_MISSING = 'aft_move_container_scan_sound_missing_v1';
@@ -74,6 +75,7 @@
     var STORAGE_KEY_WINDOW_FOCUS_INDICATOR_DIRTY = 'aft_move_container_window_focus_indicator_dirty_v1';
     var STORAGE_KEY_USER_PROFILE_DIRTY = 'aft_move_container_user_profile_dirty_v1';
     var STORAGE_KEY_SCAN_HISTORY = 'aft_move_container_scan_history_v1';
+    var STORAGE_KEY_CLIPBOARD_TRACE = 'aft_dropzoner_clipboard_trace_v1';
     var STORAGE_KEY_SCAN_HISTORY_COLLAPSED = 'aft_move_container_scan_history_collapsed_v1';
     var STORAGE_KEY_SCAN_HISTORY_HEIGHT = 'aft_move_container_scan_history_height_v1';
     var STORAGE_KEY_SCAN_HISTORY_EXPANDED_HEIGHT = 'aft_move_container_scan_history_expanded_height_v1';
@@ -144,6 +146,8 @@
     var lastDefaultSourceScanAt = 0;
     var dropZoneScanSequence = 0;
     var dropZoneSequenceActive = false;
+    var queuedDropZoneSelection = null;
+    var queuedDropZoneTimer = null;
     var activeAgeButtonId = '';
     var activeAgeDropZoneText = '';
     var activeAgeDropZoneLabel = '';
@@ -1458,6 +1462,7 @@
     var invitationCheckActive = false;
     var invitationCheckMessage = '';
     var invitationProtocolReady = false;
+    var invitationSelectionSupported = false;
     var invitationDialog = null;
 
     function requestDropzonerInvitation(action, payload, callback) {
@@ -1482,6 +1487,7 @@
             profile_group_limit: 'Brak miejsca na kolejne grupy lub Drop-Zony w profilu.',
             invalid_invitation_groups: 'Wybierz maksymalnie 40 grup.',
             invalid_invitation_buttons: 'Wybierz maksymalnie 200 Drop-Zon.',
+            invalid_invitation_selection: 'Wybierz co najmniej jedn\u0105 Drop-Zon\u0119 lub histori\u0119.',
             invitation_limit: 'Osi\u0105gni\u0119to limit zaprosze\u0144. Spr\u00f3buj ponownie p\u00f3\u017aniej.'
         };
         if (status === 413) {
@@ -1540,6 +1546,7 @@
             invitationCheckActive = false;
             if (status === 200 && response && response.protocol === 2 && Array.isArray(response.invitations)) {
                 invitationProtocolReady = true;
+                invitationSelectionSupported = response.selectionSupported === true;
                 invitationInbox = response.invitations;
                 invitationCheckMessage = '';
                 updateInvitationBadges();
@@ -1559,9 +1566,11 @@
         return button;
     }
 
-    function invitationDuplicateCodes(invite, saved) {
-        return invite.groups.flatMap(function (group) {
-            return group.buttons.map(function (button) { return button.text || button.label; });
+    function invitationDuplicateCodes(invite, saved, selection) {
+        return invite.groups.flatMap(function (group, index) {
+            return group.buttons.filter(function (_, buttonIndex) {
+                return !selection || selection.buttons[index].includes(buttonIndex);
+            }).map(function (button) { return button.text || button.label; });
         }).filter(function (code) { return saved.has(code); });
     }
 
@@ -1591,6 +1600,10 @@
         invitationInbox.forEach(function (invite) {
             var card = invitationElement(view.inboxList, 'article', 'aft-invitation-row');
             invitationElement(card, 'strong', null, 'Udost\u0119pnia: ' + invite.from);
+            if (invitationSelectionSupported) {
+                renderInvitationSelection(view, card, invite, savedCodes);
+                return;
+            }
             invite.groups.forEach(function (group) {
                 var details = invitationElement(card, 'details', 'aft-invitation-bundle');
                 var name = group.id === UNGROUPED_GROUP_ID ? 'No name' : group.name || 'No name';
@@ -1630,7 +1643,67 @@
         });
     }
 
-    function decideDropzonerInvitation(view, invite, action, mode, confirmed) {
+    function renderInvitationSelection(view, card, invite, savedCodes) {
+        var locked = invite.state === 'accepting';
+        var selection = invite.selection || view.inboxSelections.get(invite.id) || {
+            buttons: invite.groups.map(function (group) { return group.buttons.map(function (_, index) { return index; }); }),
+            history: Boolean(invite.history)
+        };
+        var busy = view.decisionActive || invitationCheckActive;
+        var rows = invite.groups.map(function (group, index) {
+            var row = createInvitationGroupOptions(card, group, 'received-' + invite.id + '-' + index, update);
+            row.toggle.disabled = locked || busy;
+            row.checks.forEach(function (check, buttonIndex) {
+                check.checked = selection.buttons[index].includes(buttonIndex);
+                check.disabled = locked || busy;
+            });
+            return row;
+        });
+        var historyCheck;
+        if (invite.history) {
+            var label = invitationElement(card, 'label', 'aft-invitation-option aft-invitation-bundle');
+            historyCheck = invitationElement(label, 'input');
+            historyCheck.type = 'checkbox';
+            historyCheck.checked = selection.history;
+            historyCheck.disabled = locked || busy;
+            var first = formatInvitationDate(invite.history.first);
+            var last = formatInvitationDate(invite.history.last);
+            invitationElement(label, 'span', null, 'Historia skan\u00f3w: ' + invite.history.count +
+                ' \u00b7 ' + first + (first === last ? '' : ' \u2013 ' + last));
+            historyCheck.addEventListener('change', update);
+        }
+        var warning = invitationElement(card, 'p', 'aft-invitation-warning');
+        var actions = invitationElement(card, 'div', 'aft-invitation-actions');
+        var decline = invitationButton(actions, 'Odrzu\u0107', 'aft-script-dialog-cancel', function () {
+            decideDropzonerInvitation(view, invite, 'decline');
+        });
+        decline.disabled = locked || busy;
+        var accept = invitationButton(actions, 'Dodaj wybrane', 'aft-script-dialog-primary', function () {
+            decideDropzonerInvitation(view, invite, 'accept', duplicates.length ? 'all' : 'auto', duplicates, locked ? undefined : selection);
+        });
+        var onlyNew = invitationButton(actions, 'Pomi\u0144 duplikaty', 'aft-script-dialog-primary', function () {
+            decideDropzonerInvitation(view, invite, 'accept', 'new', duplicates, locked ? undefined : selection);
+        });
+        var known = new Set(Array.from(savedCodes).concat(invite.remoteDuplicates || []));
+        var duplicates;
+        function update() {
+            selection = {
+                buttons: rows.map(function (row) {
+                    updateInvitationGroupOptions(row);
+                    return row.checks.flatMap(function (check, index) { return check.checked ? [index] : []; });
+                }),
+                history: Boolean(historyCheck && historyCheck.checked)
+            };
+            if (!locked) view.inboxSelections.set(invite.id, selection);
+            duplicates = invitationDuplicateCodes(invite, known, selection);
+            warning.hidden = onlyNew.hidden = duplicates.length === 0;
+            warning.textContent = duplicates.length ? 'Ju\u017c zapisane Drop-Zony: ' + duplicates.length + '.' : '';
+            accept.disabled = onlyNew.disabled = busy || (!selection.history && !selection.buttons.some(function (buttons) { return buttons.length; }));
+        }
+        update();
+    }
+
+    function decideDropzonerInvitation(view, invite, action, mode, confirmed, selection) {
         if (view.decisionActive || invitationCheckActive) {
             return;
         }
@@ -1639,12 +1712,15 @@
         refreshDropzonerInvitationInbox();
         var body = action === 'accept' ? {
             mode: mode,
-            localDuplicates: Array.from(new Set(invitationDuplicateCodes(invite, savedInvitationCodes()))),
+            localDuplicates: Array.from(new Set(invitationDuplicateCodes(invite, savedInvitationCodes(), selection || invite.selection))),
             confirmedDuplicates: Array.from(new Set(confirmed || []))
         } : null;
-        requestDropzonerInvitation(encodeURIComponent(invite.id) + '/' + action, body, function (status, response) {
+        if (body && selection) body.selection = selection;
+        var route = body && selection ? 'accept-selected' : action;
+        requestDropzonerInvitation(encodeURIComponent(invite.id) + '/' + route, body, function (status, response) {
             view.decisionActive = false;
             if (status === 200 && response) {
+                view.inboxSelections.delete(invite.id);
                 invitationInbox = invitationInbox.filter(function (entry) { return entry.id !== invite.id; });
                 if (action === 'accept') {
                     userProfileSyncRemoteRevision = Math.max(userProfileSyncRemoteRevision, Number(response.revision) || 0);
@@ -1668,6 +1744,51 @@
         });
     }
 
+    function createInvitationGroupOptions(parent, group, id, update) {
+        var row = invitationElement(parent, 'section', 'aft-invitation-row');
+        var header = invitationElement(row, 'div', 'aft-invitation-group-head');
+        var title = invitationElement(header, 'label', 'aft-invitation-option');
+        var toggle = invitationElement(title, 'input');
+        toggle.type = 'checkbox';
+        var name = group.id === UNGROUPED_GROUP_ID ? 'No name' : group.name || 'No name';
+        invitationElement(title, 'strong', null, name);
+        var count = invitationElement(title, 'span', 'aft-invitation-quantity');
+        var options = invitationElement(row, 'div', 'aft-invitation-options');
+        options.id = 'aft-invitation-options-' + id;
+        options.hidden = true;
+        var expand = invitationButton(header, 'Rozwi\u0144', 'aft-script-dialog-cancel', function () {
+            options.hidden = !options.hidden;
+            expand.textContent = options.hidden ? 'Rozwi\u0144' : 'Zwi\u0144';
+            expand.setAttribute('aria-expanded', String(!options.hidden));
+        });
+        expand.setAttribute('aria-controls', options.id);
+        expand.setAttribute('aria-expanded', 'false');
+        var checks = group.buttons.map(function (button) {
+            var option = invitationElement(options, 'label', 'aft-invitation-option');
+            var check = invitationElement(option, 'input');
+            check.type = 'checkbox';
+            invitationElement(option, 'span', null, button.label);
+            if (button.text !== button.label) {
+                invitationElement(option, 'code', null, button.text);
+            }
+            check.addEventListener('change', update);
+            return check;
+        });
+        toggle.addEventListener('change', function () {
+            checks.forEach(function (check) { check.checked = toggle.checked; });
+            update();
+        });
+        return { group: group, toggle: toggle, checks: checks, count: count };
+    }
+
+    function updateInvitationGroupOptions(row) {
+        var count = row.checks.filter(function (check) { return check.checked; }).length;
+        row.toggle.checked = count === row.checks.length;
+        row.toggle.indeterminate = count > 0 && count < row.checks.length;
+        row.count.textContent = count + '/' + row.checks.length;
+        return count;
+    }
+
     function createInvitationComposer(view, panel) {
         var form = invitationElement(panel, 'form', 'aft-invitation-form');
         var label = invitationElement(form, 'label', 'aft-script-dialog-field');
@@ -1681,40 +1802,7 @@
         var groups = invitationElement(form, 'div', 'aft-invitation-list');
         var shareableGroups = JSON.parse(JSON.stringify(scanGroups));
         var rows = shareableGroups.filter(function (group) { return group.buttons.length; }).map(function (group, index) {
-            var row = invitationElement(groups, 'section', 'aft-invitation-row');
-            var header = invitationElement(row, 'div', 'aft-invitation-group-head');
-            var title = invitationElement(header, 'label', 'aft-invitation-option');
-            var toggle = invitationElement(title, 'input');
-            toggle.type = 'checkbox';
-            var name = group.id === UNGROUPED_GROUP_ID ? 'No name' : group.name;
-            invitationElement(title, 'strong', null, name);
-            var count = invitationElement(title, 'span', 'aft-invitation-quantity');
-            var options = invitationElement(row, 'div', 'aft-invitation-options');
-            options.id = 'aft-invitation-options-' + index;
-            options.hidden = true;
-            var expand = invitationButton(header, 'Rozwi\u0144', 'aft-script-dialog-cancel', function () {
-                options.hidden = !options.hidden;
-                expand.textContent = options.hidden ? 'Rozwi\u0144' : 'Zwi\u0144';
-                expand.setAttribute('aria-expanded', String(!options.hidden));
-            });
-            expand.setAttribute('aria-controls', options.id);
-            expand.setAttribute('aria-expanded', 'false');
-            var checks = group.buttons.map(function (button) {
-                var option = invitationElement(options, 'label', 'aft-invitation-option');
-                var check = invitationElement(option, 'input');
-                check.type = 'checkbox';
-                invitationElement(option, 'span', null, button.label);
-                if (button.text !== button.label) {
-                    invitationElement(option, 'code', null, button.text);
-                }
-                check.addEventListener('change', update);
-                return check;
-            });
-            toggle.addEventListener('change', function () {
-                checks.forEach(function (check) { check.checked = toggle.checked; });
-                update();
-            });
-            return { group: group, toggle: toggle, checks: checks, count: count };
+            return createInvitationGroupOptions(groups, group, index, update);
         });
         if (!rows.length) {
             invitationElement(groups, 'p', 'aft-invitation-note', 'Brak Drop-Zon do udost\u0119pnienia.');
@@ -1780,12 +1868,7 @@
         }
 
         function update() {
-            rows.forEach(function (row) {
-                var count = row.checks.filter(function (check) { return check.checked; }).length;
-                row.toggle.checked = count === row.checks.length;
-                row.toggle.indeterminate = count > 0 && count < row.checks.length;
-                row.count.textContent = count + '/' + row.checks.length;
-            });
+            rows.forEach(updateInvitationGroupOptions);
             var selected = selection();
             var total = selected.reduce(function (count, group) { return count + group.buttons.length; }, 0);
             var historyCount = historySelection().length;
@@ -1849,6 +1932,7 @@
     function openDropzonerInvitations() {
         var view = createAftEditDialog('Udost\u0119pnianie');
         invitationDialog = view;
+        view.inboxSelections = new Map();
         view.card.classList.add('aft-invitation-dialog');
         var tabs = invitationElement(view.fields, 'nav', 'aft-invitation-tabs');
         tabs.setAttribute('aria-label', 'Udost\u0119pnianie');
@@ -1882,6 +1966,567 @@
         show(invitationInbox.length > 0);
         (invitationInbox.length ? view.inboxTab : shareTab).focus();
     }
+    var peculiarReportIndexes = new Map();
+    var selectedPeculiarOrigin = null;
+    var PECULIAR_REPORT_CACHE_MS = 5 * 60 * 1000;
+    var PECULIAR_REPORT_RETRY_MS = 30 * 1000;
+
+    function getSelectedPeculiarOrigin() {
+        return selectedPeculiarOrigin || INVENTORY_API_ORIGIN;
+    }
+
+    function getAlternatePeculiarOrigin(origin) {
+        return 'https://' + (origin === 'https://' + LEGACY_PECULIAR_HOST ? AFTX_PECULIAR_HOST : LEGACY_PECULIAR_HOST);
+    }
+
+    function rememberPeculiarOrigin(firstOrigin, workingOrigin) {
+        if (firstOrigin === workingOrigin || getSelectedPeculiarOrigin() !== firstOrigin) return;
+        selectedPeculiarOrigin = workingOrigin;
+        document.querySelectorAll('.aft-scan-history-container-link-peculiar').forEach(function (link) {
+            if (link.href.indexOf(firstOrigin + '/') === 0) {
+                link.href = workingOrigin + link.href.slice(firstOrigin.length);
+            }
+        });
+    }
+
+    function isPeculiarResponseFrom(response, origin) {
+        if (!response || !(response.status >= 200 && response.status < 300)) return false;
+        try {
+            return !response.finalUrl || new URL(response.finalUrl).origin === origin;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function requestPeculiarReportData(origin, path, responseType) {
+        return new Promise(function (resolve, reject) {
+            GM_xmlhttpRequest({
+                method: 'GET',
+                url: origin + path,
+                anonymous: false,
+                responseType: responseType,
+                timeout: INVENTORY_REQUEST_TIMEOUT_MS,
+                onload: function (response) {
+                    if (isPeculiarResponseFrom(response, origin)) {
+                        resolve(response);
+                    } else {
+                        reject(new Error('Peculiar report request failed'));
+                    }
+                },
+                onerror: reject,
+                ontimeout: reject,
+                onabort: reject
+            });
+        });
+    }
+
+    function getPeculiarReportProfiles(origin, doc) {
+        var prefix = '/' + encodeURIComponent(INVENTORY_WAREHOUSE_ID) + '/report/';
+        var groups = new Set();
+        doc.querySelectorAll('table[id$="_CURRENT_CONTAINER"] a[href*="/report/"]').forEach(function (link) {
+            var href = new URL(link.getAttribute('href'), origin);
+            var profile = href.pathname.slice(prefix.length);
+            if (href.origin === origin && href.pathname.startsWith(prefix) &&
+                    /^[A-Za-z0-9_-]+$/.test(profile)) groups.add(profile);
+        });
+        if (!groups.size || groups.size > 40) throw new Error('Peculiar report profiles unavailable');
+        return Array.from(groups);
+    }
+
+    async function readPeculiarReport(origin, profile, level, type) {
+        var path = '/records/' + encodeURIComponent(INVENTORY_WAREHOUSE_ID) + '/' + encodeURIComponent(profile);
+        if (level && type) path += '?containerLevel=' + encodeURIComponent(level) + '&containerType=' + encodeURIComponent(type);
+        var data = parseInventoryResponse(await requestPeculiarReportData(origin, path, 'json'));
+        if (!data || !Array.isArray(data.containerRecords) || typeof data.truncated !== 'boolean') {
+            throw new Error('Invalid Peculiar report');
+        }
+        var ages = new Map();
+        data.containerRecords.forEach(function (row) {
+            if (!row || typeof row.scannableId !== 'string' || typeof row.oldestInventoryAgeMills !== 'number' ||
+                    !Number.isFinite(row.oldestInventoryAgeMills) || row.oldestInventoryAgeMills < 0) return;
+            var previous = ages.get(row.scannableId);
+            if (previous === undefined || row.oldestInventoryAgeMills > previous) {
+                ages.set(row.scannableId, row.oldestInventoryAgeMills);
+            }
+        });
+        return { ages: ages, truncated: data.truncated };
+    }
+
+    function getProblemSolvePartitions(origin, doc) {
+        var path = '/' + encodeURIComponent(INVENTORY_WAREHOUSE_ID) + '/report/ProblemSolve';
+        var parts = new Map();
+        doc.querySelectorAll('table[id^="ProblemSolve_"] a[href*="/report/ProblemSolve"]').forEach(function (link) {
+            var href = new URL(link.getAttribute('href'), origin);
+            var level = href.searchParams.get('containerLevel');
+            var type = href.searchParams.get('containerType');
+            if (href.origin === origin && href.pathname === path && type && /^[A-Za-z0-9_-]+$/.test(type) &&
+                    /^(CURRENT|PARENT|GRANDPARENT)_CONTAINER$/.test(level || '')) {
+                parts.set(level + ':' + type, { level: level, type: type });
+            }
+        });
+        return parts;
+    }
+
+    function getPeculiarUpdateStamp(doc) {
+        var timestamps = new Set();
+        doc.querySelectorAll('span.a-size-small.a-color-state').forEach(function (element) {
+            var value = element.textContent.trim().replace(/\s+/g, ' ');
+            if (/^(?=.*\d{4})(?=.*\d{1,2}:\d{2}:\d{2}\s)(?:.+\s)?(?:CET|CEST|UTC|GMT)$/i.test(value)) {
+                timestamps.add(value);
+            }
+        });
+        return timestamps.size === 1 ? timestamps.values().next().value : null;
+    }
+
+    function parsePeculiarUpdateStamp(stamp) {
+        if (!stamp) return null;
+        var date = /^(\d{1,2}) ([^\s]+) (\d{4}) (\d{1,2}):(\d{2}):(\d{2}) (CET|CEST|UTC|GMT)$/i.exec(stamp);
+        if (!date) return null;
+        var months = ['stycznia', 'lutego', 'marca', 'kwietnia', 'maja', 'czerwca', 'lipca', 'sierpnia', 'wrze\u015bnia', 'pa\u017adziernika', 'listopada', 'grudnia'];
+        var englishMonths = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
+        var monthName = date[2].toLowerCase();
+        var month = months.indexOf(monthName);
+        if (month < 0) month = englishMonths.indexOf(monthName);
+        var year = Number(date[3]), day = Number(date[1]), hours = Number(date[4]);
+        var minutes = Number(date[5]), seconds = Number(date[6]);
+        if (month < 0 || hours > 23 || minutes > 59 || seconds > 59) return null;
+        var local = new Date(Date.UTC(year, month, day, hours, minutes, seconds));
+        if (local.getUTCFullYear() !== year || local.getUTCMonth() !== month || local.getUTCDate() !== day) return null;
+        var zone = date[7].toUpperCase();
+        var offset = zone === 'CEST' ? 2 : zone === 'CET' ? 1 : 0;
+        return local.getTime() - offset * 60 * 60 * 1000;
+    }
+
+    async function refreshPeculiarReportIndex(origin, cached) {
+        var path = '/' + encodeURIComponent(INVENTORY_WAREHOUSE_ID) + '/overview';
+        var response = await requestPeculiarReportData(origin, path, 'text');
+        var doc = new DOMParser().parseFromString(response.responseText, 'text/html');
+        var stamp = getPeculiarUpdateStamp(doc);
+        if (cached.reports && stamp === cached.stamp && (stamp || now() < cached.expiresAt)) {
+            return cached.reports;
+        }
+        var profiles = getPeculiarReportProfiles(origin, doc);
+        var reports = profiles.map(function (profile) {
+            return { profile: profile, report: null, partitions: new Map() };
+        });
+        var reads = reports.map(function (entry) {
+            return async function () { entry.report = await readPeculiarReport(origin, entry.profile); };
+        });
+        var problemSolve = reports.find(function (entry) { return entry.profile === 'ProblemSolve'; });
+        if (problemSolve) {
+            getProblemSolvePartitions(origin, doc).forEach(function (part, key) {
+                reads.push(async function () {
+                    var report = await readPeculiarReport(origin, problemSolve.profile, part.level, part.type);
+                    problemSolve.partitions.set(key, report);
+                });
+            });
+        }
+        var cursor = 0;
+        async function readNext() {
+            while (cursor < reads.length) {
+                await reads[cursor++]();
+            }
+        }
+        await Promise.all(Array.from({ length: Math.min(3, reads.length) }, readNext));
+        if (problemSolve) {
+            problemSolve.partitions.forEach(function (report) {
+                report.ages.forEach(function (age, id) {
+                    var previous = problemSolve.report.ages.get(id);
+                    if (previous === undefined || age > previous) problemSolve.report.ages.set(id, age);
+                });
+            });
+        }
+        cached.reports = reports;
+        cached.stamp = stamp;
+        reports.updatedAt = parsePeculiarUpdateStamp(stamp);
+        cached.expiresAt = now() + PECULIAR_REPORT_CACHE_MS;
+        return reports;
+    }
+
+    function getPeculiarReportIndex(origin) {
+        var cached = peculiarReportIndexes.get(origin);
+        if (!cached) {
+            cached = {};
+            peculiarReportIndexes.set(origin, cached);
+        }
+        if (!cached.request) {
+            cached.request = refreshPeculiarReportIndex(origin, cached).then(function (reports) {
+                cached.request = null;
+                return reports;
+            }, function (error) {
+                cached.retryAfter = now() + PECULIAR_REPORT_RETRY_MS;
+                throw error;
+            });
+        } else if (cached.retryAfter && now() >= cached.retryAfter) {
+            cached.request = null;
+            cached.retryAfter = null;
+            return getPeculiarReportIndex(origin);
+        }
+        return cached.request;
+    }
+
+    async function readCompletePeculiarPartition(origin, entry, container, containerId) {
+        var levels = ['CURRENT_CONTAINER', 'PARENT_CONTAINER', 'GRANDPARENT_CONTAINER'];
+        var attempted = false;
+        var incompleteReport = false;
+        for (var index = 0; index < levels.length && container; index++, container = container.parent) {
+            var type = container.type;
+            if (typeof type !== 'string' || !type) continue;
+            attempted = true;
+            var key = levels[index] + ':' + type;
+            if (!entry.partitions.has(key)) {
+                entry.partitions.set(key, readPeculiarReport(origin, entry.profile, levels[index], type).catch(function () { return null; }));
+            }
+            var report = await entry.partitions.get(key);
+            incompleteReport = incompleteReport || !!report;
+            if (report && (!report.truncated || report.ages.has(containerId))) {
+                return report;
+            }
+        }
+        var incomplete = new Error('Peculiar report remains truncated');
+        if (incompleteReport || !attempted) incomplete.name = 'PeculiarReportIncomplete';
+        throw incomplete;
+    }
+
+    async function findPeculiarReportedAge(origin, containerId, container) {
+        var index = await getPeculiarReportIndex(origin);
+        var oldest = null;
+        for (var position = 0; position < index.length; position++) {
+            var entry = index[position];
+            var report = entry.report;
+            if (report.truncated && !report.ages.has(containerId)) {
+                report = await readCompletePeculiarPartition(origin, entry, await container, containerId);
+            }
+            var age = report.ages.get(containerId);
+            if (age !== undefined && (oldest === null || age > oldest)) oldest = age;
+        }
+        return oldest === null ? null : { age: oldest, updatedAt: index.updatedAt };
+    }
+    async function readResearchAgePage(origin, endpoint, data, timeout) {
+        return new Promise(function (resolve, reject) {
+            var url = origin + '/' + encodeURIComponent(INVENTORY_WAREHOUSE_ID) + '/results/' + endpoint;
+            GM_xmlhttpRequest({
+                method: 'POST',
+                url: url,
+                headers: {
+                    'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                    'X-Requested-With': 'XMLHttpRequest'
+                },
+                data: new URLSearchParams(data).toString(),
+                timeout: timeout || INVENTORY_REQUEST_TIMEOUT_MS,
+                onload: function (response) {
+                    try {
+                        if (response.status < 200 || response.status >= 300 ||
+                                (response.finalUrl && new URL(response.finalUrl).origin !== origin)) {
+                            throw new Error('Research request failed');
+                        }
+                        var html = response.responseText;
+                        if (/^\s*<tr[\s>]/i.test(html)) html = '<table><tbody>' + html + '</tbody></table>';
+                        resolve(new DOMParser().parseFromString(html, 'text/html'));
+                    } catch (error) {
+                        reject(error);
+                    }
+                },
+                onerror: reject,
+                ontimeout: reject,
+                onabort: reject
+            });
+        });
+    }
+
+    async function readResearchAgeRows(origin, endpoint, data, fields) {
+        var doc = await readResearchAgePage(origin, endpoint, data);
+        var table = doc.getElementById('table-' + endpoint);
+        if (!table || !table.tBodies.length) throw new Error('Research table unavailable');
+        var indices = fields.map(function (field) {
+            var header = doc.getElementById(endpoint + '-' + field);
+            if (!header || header.closest('table') !== table) throw new Error('Research column unavailable');
+            return header.cellIndex;
+        });
+        var tokens = new Set();
+        var rows = [];
+        while (true) {
+            var pageRows = Array.from((table || doc).querySelectorAll('tbody tr'));
+            if (!table && !pageRows.length) {
+                throw new Error('Research continuation unavailable');
+            }
+            pageRows.forEach(function (row) {
+                if (row.querySelector('.dataTables_empty')) return;
+                var values = indices.map(function (index) {
+                    if (!row.cells[index]) throw new Error('Invalid Research row');
+                    return trimText(row.cells[index].textContent);
+                });
+                rows.push({ values: values, at: Date.parse(row.getAttribute('data-row-id')) });
+            });
+            var tokenField = doc.querySelector('.pagination-token');
+            var token = tokenField && trimText(tokenField.value || tokenField.textContent);
+            if (!token || token === 'true') return rows;
+            if (tokens.has(token) || tokens.size >= 100) throw new Error('Incomplete Research history');
+            tokens.add(token);
+            doc = await readResearchAgePage(origin, endpoint + '-more', { token: token });
+            table = doc.getElementById('table-' + endpoint);
+        }
+    }
+
+    function researchAgeQuantity(value, allowSigned) {
+        var number = Number(value.replace(/[\s,]/g, ''));
+        if (allowSigned) number = Math.abs(number);
+        if (!Number.isSafeInteger(number) || number <= 0) throw new Error('Invalid Research quantity');
+        return number;
+    }
+
+    function researchCalendarDate(value) {
+        var year = Number(value && value.year);
+        var month = Number(value && value.month);
+        var day = Number(value && value.day);
+        var date = new Date(Date.UTC(year, month - 1, day));
+        if (year < 2000 || date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) {
+            throw new Error('Research date unavailable');
+        }
+        return { date: date.getTime(), text: String(month).padStart(2, '0') + '/' + String(day).padStart(2, '0') + '/' + year };
+    }
+
+    async function researchAgeDateRange(origin, containerId, lastMove) {
+        var doc = await readResearchAgePage(origin, 'inventory-history', { s: containerId });
+        var input = doc.getElementById('searchStart');
+        var calendar = input && input.closest('.a-cal-calendar-container');
+        var config = calendar && (calendar.querySelector('[data-a-cal-attributes]') || calendar);
+        var dates = JSON.parse(config && config.getAttribute('data-a-cal-attributes'));
+        if (!dates) throw new Error('Research calendar unavailable');
+        var start = researchCalendarDate(dates.minDate);
+        var end = researchCalendarDate(dates.maxDate);
+        if (lastMove !== null) {
+            var local = new Intl.DateTimeFormat('en-US', {
+                timeZone: 'Europe/Warsaw', month: '2-digit', day: '2-digit', year: 'numeric'
+            }).formatToParts(new Date(lastMove));
+            var parts = Object.fromEntries(local.map(function (part) { return [part.type, part.value]; }));
+            var moveDay = researchCalendarDate(parts);
+            if (moveDay.date > start.date) start = moveDay;
+        }
+        if (end.date < start.date) throw new Error('Research calendar range invalid');
+        return { s: containerId, startSearchDateString: start.text, endSearchDateString: end.text, dateStringFormat: 'MM/dd/yyyy' };
+    }
+
+    function researchInventoryAgeGroups(inventory, history, containerId, lastMove, measuredAt) {
+        var skuWithoutIdentity = new Set();
+        inventory.concat(history).forEach(function (row) {
+            if (!row.lpn && row.sku) skuWithoutIdentity.add(row.sku);
+        });
+        function identity(row) {
+            return row.sku && skuWithoutIdentity.has(row.sku) ? 'sku:' + row.sku : row.lpn ? 'lpn:' + row.lpn : '';
+        }
+        var inventoryGroups = new Map();
+        inventory.forEach(function (row) {
+            var key = identity(row);
+            if (!key) throw new Error('Research inventory identity unavailable');
+            if (!inventoryGroups.has(key)) inventoryGroups.set(key, { quantity: 0, events: [], items: [] });
+            var group = inventoryGroups.get(key);
+            group.quantity += row.quantity;
+            group.items.push(row);
+        });
+        history.forEach(function (row) {
+            var group = inventoryGroups.get(identity(row));
+            if (!group || row.at > measuredAt || (lastMove !== null && row.at <= lastMove)) return;
+            if (!Number.isFinite(row.at)) throw new Error('Research event time unavailable');
+            var enters = row.to === containerId && row.from !== containerId;
+            var leaves = row.from === containerId && row.to !== containerId;
+            if (row.op === 'A') group.events.push({ at: row.at, change: 1, quantity: row.quantity });
+            if (row.op === 'M' && enters) group.events.push({ at: row.at, change: 1, quantity: row.quantity });
+            if ((row.op === 'M' || row.op === 'D') && leaves) group.events.push({ at: row.at, change: -1, quantity: row.quantity });
+            if (row.op === 'R' && row.oldOwner && row.newOwner && row.oldOwner !== row.newOwner) {
+                group.events.push({ at: row.at, change: 0, quantity: row.quantity });
+            }
+        });
+
+        inventoryGroups.forEach(function (group) {
+            var initial = group.events.reduce(function (quantity, event) {
+                return quantity - event.change * event.quantity;
+            }, group.quantity);
+            if (initial < 0) throw new Error('Research inventory history is inconsistent');
+            var batches = initial ? [{ at: lastMove, quantity: initial }] : [];
+            function removeNewest(quantity) {
+                while (quantity && batches.length) {
+                    var batch = batches[batches.length - 1];
+                    var removed = Math.min(quantity, batch.quantity);
+                    batch.quantity -= removed;
+                    quantity -= removed;
+                    if (!batch.quantity) batches.pop();
+                }
+                if (quantity) throw new Error('Research inventory history is incomplete');
+            }
+            group.events.sort(function (a, b) { return a.at - b.at || [-1, 1, 0].indexOf(a.change) - [-1, 1, 0].indexOf(b.change); });
+            group.events.forEach(function (event) {
+                if (event.change <= 0) removeNewest(event.quantity);
+                if (event.change >= 0) batches.push({ at: event.at, quantity: event.quantity });
+            });
+            if (!batches.length) throw new Error('Research age is unknown');
+            group.oldestAt = batches[0].at;
+        });
+        return Array.from(inventoryGroups.values());
+    }
+
+    function estimateResearchInventoryAge(inventory, history, containerId, lastMove, measuredAt) {
+        var oldest = Infinity;
+        researchInventoryAgeGroups(inventory, history, containerId, lastMove, measuredAt).forEach(function (group) {
+            if (group.oldestAt === null) throw new Error('Research age is unknown');
+            oldest = Math.min(oldest, group.oldestAt);
+        });
+        return Number.isFinite(oldest) ? Math.max(0, measuredAt - oldest) : null;
+    }
+
+    function researchOwnerMatches(consumer, owner) {
+        if (!consumer || !owner) return false;
+        var current = consumer.toLowerCase().replace(/_/g, '-');
+        var recorded = owner.toLowerCase().replace(/_/g, '-');
+        if (current === 'unowned') return ['unowned', 'inventory', 'unsellable'].includes(recorded);
+        if (current === 'transshipment' && recorded === 'transshipment-inv') return true;
+        return !!current && current === recorded;
+    }
+
+    async function readResearchUnlocatedOwnerReset(origin, containerId, items, range, measuredAt, lastMove) {
+        var item = items[0];
+        var quantity = items.reduce(function (sum, current) { return sum + current.quantity; }, 0);
+        var rows = await readResearchAgeRows(origin, 'inventory-history', Object.assign({}, range, { s: item.lpn || item.sku }),
+            ['op', 'fcsku', 'lpn', 'quantity', 'old-bin', 'new-bin', 'old-owner', 'new-owner']);
+        var events = rows.filter(function (row) {
+            var v = row.values;
+            return (item.lpn ? v[2] === item.lpn : v[1] === item.sku && !v[2]) && /^(A|D|M|R)$/.test(v[0]) &&
+                Number.isFinite(row.at) && row.at <= measuredAt;
+        }).sort(function (a, b) { return b.at - a.at; });
+        var latest = events[0];
+        if (!latest || (lastMove !== null && latest.at <= lastMove)) return null;
+        var v = latest.values;
+        if (v[0] !== 'R' || v[1] !== item.sku || v[4] || v[5] || !v[6] || !v[7] || v[6] === v[7] ||
+                !items.every(function (current) { return researchOwnerMatches(current.consumer, v[7]); })) return null;
+        var resetAt = latest.at;
+        var resetQuantity = 0;
+        for (var index = 0; index < events.length; index++) {
+            var event = events[index];
+            var values = event.values;
+            if (latest.at - event.at > 60000 || values[0] !== 'R' || values[1] !== item.sku || values[4] || values[5] ||
+                    values[6] !== v[6] || values[7] !== v[7]) break;
+            resetAt = event.at;
+            resetQuantity += researchAgeQuantity(values[3], true);
+        }
+        if (lastMove !== null && resetAt <= lastMove) return null;
+        if (item.lpn) return resetQuantity === quantity ? resetAt : null;
+
+        var inventory = await readResearchAgeRows(origin, 'inventory', { s: item.sku },
+            ['container', 'fcSku', 'lpn', 'quantity', 'consumer', 'rootContainerScannableId']);
+        var matches = inventory.filter(function (row) { return row.values[1] === item.sku; });
+        if (!matches.length || matches.some(function (row) {
+            return !!row.values[2] || !researchOwnerMatches(row.values[4], v[7]);
+        })) return null;
+        var allQuantity = 0;
+        var localQuantity = 0;
+        var roots = new Set();
+        matches.forEach(function (row) {
+            var units = researchAgeQuantity(row.values[3]);
+            allQuantity += units;
+            if (row.values[0] === containerId) localQuantity += units;
+            roots.add(row.values[5]);
+        });
+        if (localQuantity !== quantity || allQuantity !== resetQuantity ||
+                (allQuantity !== localQuantity && (roots.size !== 1 || roots.has('')))) return null;
+        return resetAt;
+    }
+
+    async function researchAgeWithUnlocatedOwnerChanges(origin, inventory, history, containerId, range, lastMove, measuredAt) {
+        var groups = researchInventoryAgeGroups(inventory, history, containerId, lastMove, measuredAt);
+        groups.sort(function (a, b) { return (a.oldestAt ?? -Infinity) - (b.oldestAt ?? -Infinity); });
+        var oldest = Infinity;
+        for (var group of groups) {
+            if (group.oldestAt !== null && group.oldestAt >= oldest) break;
+            var ageSince = group.oldestAt;
+            var identities = new Map();
+            group.items.forEach(function (item) {
+                var key = JSON.stringify([item.sku, item.lpn]);
+                if (!identities.has(key)) identities.set(key, []);
+                identities.get(key).push(item);
+            });
+            var resetAt = Infinity;
+            for (var items of identities.values()) {
+                var itemReset = await readResearchUnlocatedOwnerReset(origin, containerId, items, range, measuredAt, lastMove)
+                    .catch(function () { return null; });
+                if (itemReset === null) {
+                    resetAt = null;
+                    break;
+                }
+                resetAt = Math.min(resetAt, itemReset);
+            }
+            if (resetAt !== null) ageSince = ageSince === null ? resetAt : Math.max(ageSince, resetAt);
+            if (ageSince === null) throw new Error('Research age is unknown');
+            oldest = Math.min(oldest, ageSince);
+        }
+        return Number.isFinite(oldest) ? oldest : null;
+    }
+
+    async function readResearchLatestContainerMove(origin, containerId, measuredAt) {
+        var moves = await readResearchAgeRows(origin, 'container-history', { s: containerId },
+            ['action', 'old-container', 'new-container']);
+        return moves.reduce(function (latest, row) {
+            var values = row.values;
+            if (values[0].toLowerCase() !== 'moved' || !values[1] || !values[2] || values[1] === values[2]) return latest;
+            if (!Number.isFinite(row.at)) throw new Error('Research movement time unavailable');
+            if (row.at > measuredAt) return latest;
+            if (!latest || row.at > latest.at) return { at: row.at, destination: values[2] };
+            if (row.at === latest.at && values[2] !== latest.destination) return { at: row.at, destination: null };
+            return latest;
+        }, null);
+    }
+
+    async function readResearchContainerAge(origin, containerId, containerRecord) {
+        var query = { s: containerId };
+        var inventoryRows = await readResearchAgeRows(origin, 'inventory', query,
+            ['container', 'fcSku', 'lpn', 'quantity', 'consumer', 'rootContainerScannableId']);
+        var inventory = inventoryRows.filter(function (row) { return row.values[0] === containerId; }).map(function (row) {
+            var values = row.values;
+            return { sku: values[1], lpn: values[2], quantity: researchAgeQuantity(values[3]),
+                consumer: values[4], root: values[5] };
+        });
+        var quantity = inventory.reduce(function (sum, row) { return sum + row.quantity; }, 0);
+        if (!quantity) {
+            if (inventoryRows.length) throw new Error('Research inventory belongs to another container');
+            return { age: null, quantity: 0 };
+        }
+        var measuredAt = now();
+        var move = await readResearchLatestContainerMove(origin, containerId, measuredAt);
+        var lastMove = move ? move.at : null;
+        if (containerRecord) {
+            var container = await containerRecord;
+            var pallet = container && container.scannableId === containerId ? container.parent : null;
+            if (pallet && pallet.type === 'PALLET' && pallet.scannableId && pallet.scannableId !== containerId &&
+                    (move ? pallet.scannableId === move.destination : inventory.every(function (item) {
+                        return item.root === pallet.scannableId;
+                    }))) {
+                var palletMove = await readResearchLatestContainerMove(origin, pallet.scannableId, measuredAt)
+                    .catch(function () { return null; });
+                if (palletMove && (lastMove === null || palletMove.at > lastMove)) lastMove = palletMove.at;
+            }
+        }
+        var range = await researchAgeDateRange(origin, containerId, lastMove);
+        var eventRows = await readResearchAgeRows(origin, 'inventory-history', range,
+            ['op', 'fcsku', 'lpn', 'quantity', 'old-bin', 'new-bin', 'old-owner', 'new-owner']);
+        var history = eventRows.filter(function (row) { return row.values[4] === containerId || row.values[5] === containerId; })
+            .filter(function (row) { return /^(A|D|M|R)$/.test(row.values[0]); }).map(function (row) {
+                var v = row.values;
+                    return { at: row.at, op: v[0], sku: v[1], lpn: v[2], quantity: researchAgeQuantity(v[3], true),
+                    from: v[4], to: v[5], oldOwner: v[6], newOwner: v[7] };
+            });
+        var ageSince = await researchAgeWithUnlocatedOwnerChanges(origin, inventory, history, containerId, range, lastMove, measuredAt);
+        return { age: ageSince === null ? null : Math.max(0, measuredAt - ageSince), quantity: quantity, ageSince: ageSince };
+    }
+
+    async function requestResearchContainerAge(containerId, containerRecord) {
+        var primary = new URL(FC_RESEARCH_RESULTS_URL).origin;
+        var alternate = FC_RESEARCH_FALLBACK_ORIGIN;
+        var start = preferredResearchOrigin === alternate ? alternate : primary;
+        try {
+            return await readResearchContainerAge(start, containerId, containerRecord);
+        } catch (error) {
+            return readResearchContainerAge(start === primary ? alternate : primary, containerId, containerRecord);
+        }
+    }
     function activateAgeDropZone(buttonId, dropZoneText, dropZoneLabel) {
         if (trimText(activeAgeDropZoneText).toLowerCase() !== trimText(dropZoneText).toLowerCase()) {
             cancelAftContainerScanQueue();
@@ -1902,8 +2547,12 @@
         var i;
         for (i = 0; i < rows.length; i++) {
             rowText = trimText(rows[i].getAttribute('data-drop-zone-text')).toLowerCase();
-            rows[i].classList.toggle('aft-scan-button-active',
-                !!activeText && rowText === activeText);
+            var selected = queuedDropZoneSelection ?
+                rows[i].getAttribute('data-button-id') === queuedDropZoneSelection.id :
+                !!activeText && rowText === activeText;
+            rows[i].classList.toggle('aft-scan-button-active', selected);
+            rows[i].classList.toggle('aft-scan-button-loading',
+                selected && (dropZoneSequenceActive || !!queuedDropZoneSelection));
         }
     }
 
@@ -1980,11 +2629,13 @@
         }
         totalQuantity = normalizeTotalQuantity(item.totalQuantity);
         status = trimText(item.status) || 'error';
-        ageText = ageMilliseconds !== null ? formatContainerAge(ageMilliseconds) : (trimText(item.ageText) || 'Not completed');
+        var storedAgeText = trimText(item.ageText);
+        ageText = ageMilliseconds !== null ? formatContainerAge(ageMilliseconds) :
+            (storedAgeText || 'Not completed');
         if (status === 'error') {
             ageText = INVENTORY_READ_ERROR_TEXT;
             ageMilliseconds = null;
-            totalQuantity = null;
+            totalQuantity = totalQuantity > 0 ? totalQuantity : null;
         } else if (status === 'missing' || (status === 'ready' && ageMilliseconds === null) ||
                 ageText === 'Brak wieku' || ageText === 'Pusty kontener' ||
                 ageText === 'Nie znaleziono' || ageText === 'Not found' || ageText === EMPTY_CONTAINER_TEXT) {
@@ -2569,7 +3220,7 @@
     }
 
     function getPeculiarOverviewUrl(containerId) {
-        return INVENTORY_API_ORIGIN + '/' + encodeURIComponent(INVENTORY_WAREHOUSE_ID) + '/overview#' +
+        return getSelectedPeculiarOrigin() + '/' + encodeURIComponent(INVENTORY_WAREHOUSE_ID) + '/overview#' +
             encodeURIComponent(PECULIAR_CONTAINER_HASH_KEY) + '=' + encodeURIComponent(trimText(containerId));
     }
 
@@ -2656,12 +3307,26 @@
         return link;
     }
 
-    function copyContainerToClipboard(containerId) {
+    function recordDropzonerClipboardCall(source) {
+        try {
+            var log = JSON.parse(window.localStorage.getItem(STORAGE_KEY_CLIPBOARD_TRACE) || '[]');
+            if (!Array.isArray(log)) log = [];
+            var at = Date.now();
+            log = log.filter(function (entry) {
+                return entry && typeof entry.at === 'number' && entry.at >= at - 7 * 86400000;
+            }).slice(-1999);
+            log.push({ at: at, source: source });
+            window.localStorage.setItem(STORAGE_KEY_CLIPBOARD_TRACE, JSON.stringify(log));
+        } catch (e) {}
+    }
+
+    function copyContainerToClipboard(containerId, source) {
         var normalizedContainerId = trimText(containerId);
         if (!normalizedContainerId || typeof GM_setClipboard !== 'function') {
             return false;
         }
         try {
+            recordDropzonerClipboardCall(source);
             GM_setClipboard(normalizedContainerId, 'text');
             return true;
         } catch (e) {}
@@ -2681,7 +3346,7 @@
         button.addEventListener('click', function (event) {
             event.preventDefault();
             event.stopPropagation();
-            copyContainerToClipboard(normalizedContainerId);
+            copyContainerToClipboard(normalizedContainerId, 'container-button');
             if (button.__aftCopyFeedbackTimer) {
                 window.clearTimeout(button.__aftCopyFeedbackTimer);
             }
@@ -2919,7 +3584,7 @@
                 'aft-scan-history-quantity-positive' : 'aft-scan-history-quantity-zero');
         }
         appendScanHistoryCell(row, 'aft-scan-history-quantity',
-            entry.status === 'error' ? '\u2014' : quantityText === null ? '--' : String(quantityText));
+            quantityText === null ? (entry.status === 'error' ? '\u2014' : '--') : String(quantityText));
         return row;
     }
 
@@ -3152,8 +3817,8 @@
             quantityText = String(quantityNumber);
         } else if (entry.status === 'error') {
             ageText = INVENTORY_READ_ERROR_TEXT;
-            quantityText = '\u2014';
-            quantityNumber = null;
+            quantityNumber = normalizeTotalQuantity(entry.totalQuantity);
+            quantityText = quantityNumber === null ? '\u2014' : String(quantityNumber);
         } else {
             ageText = '--';
             quantityText = '--';
@@ -3304,6 +3969,35 @@
                 requestFreshContainerAge(entry.containerId, entry.id);
             }
         }
+    }
+
+    function confirmClearScanHistory(button) {
+        if (!scanHistoryEntries.length) return;
+        if (button.__aftHistoryClearTimer) {
+            resetHistoryClearConfirmation(button);
+            clearScanHistory();
+            return;
+        }
+        button.__aftHistoryClearOriginal = { html: button.innerHTML, title: button.title, style: button.style.cssText };
+        button.textContent = '!';
+        button.title = 'Kliknij ponownie, aby wyczy\u015bci\u0107 histori\u0119';
+        button.setAttribute('aria-label', button.title);
+        button.style.setProperty('background', '#E07B5B', 'important');
+        button.style.setProperty('border-color', '#E07B5B', 'important');
+        button.style.setProperty('color', '#ffffff', 'important');
+        animateDeleteConfirmation(button);
+        button.__aftHistoryClearTimer = window.setTimeout(function () { resetHistoryClearConfirmation(button); }, DELETE_CONFIRM_MS);
+    }
+
+    function resetHistoryClearConfirmation(button) {
+        var original = button.__aftHistoryClearOriginal;
+        window.clearTimeout(button.__aftHistoryClearTimer);
+        button.__aftHistoryClearTimer = null;
+        button.__aftHistoryClearOriginal = null;
+        button.innerHTML = original.html;
+        button.title = original.title;
+        button.setAttribute('aria-label', original.title);
+        button.style.cssText = original.style;
     }
 
     function clearScanHistory() {
@@ -3516,14 +4210,14 @@
         } else if (status === 'error') {
             entry.ageText = INVENTORY_READ_ERROR_TEXT;
             entry.ageMilliseconds = null;
-            entry.totalQuantity = null;
+            entry.totalQuantity = normalizeTotalQuantity(totalQuantity);
         } else {
             entry.ageText = ageText;
             entry.ageMilliseconds = ageMilliseconds === undefined ? null : ageMilliseconds;
             entry.totalQuantity = normalizeTotalQuantity(totalQuantity);
         }
         if (isScanHistoryEntryOverAgeLimit(entry)) {
-            copyContainerToClipboard(entry.containerId);
+            copyContainerToClipboard(entry.containerId, 'container-auto');
         }
         playScanResultSound(entry);
         saveScanHistory();
@@ -3540,97 +4234,186 @@
         return null;
     }
 
+
+    function isAdvancedAgeLookupEnabled() {
+        return storageGet(STORAGE_KEY_ADVANCED_AGE_LOOKUP, '1') !== '0';
+    }
+
+    async function requestResearchEmptyInventory(containerId) {
+        var primary = new URL(FC_RESEARCH_RESULTS_URL).origin;
+        var origin = preferredResearchOrigin === FC_RESEARCH_FALLBACK_ORIGIN ? FC_RESEARCH_FALLBACK_ORIGIN : primary;
+        var doc;
+        try {
+            doc = await readResearchAgePage(origin, 'inventory', { s: containerId }, FC_RESEARCH_PROBE_TIMEOUT_MS);
+        } catch (error) {
+            var alternate = origin === primary ? FC_RESEARCH_FALLBACK_ORIGIN : primary;
+            doc = await readResearchAgePage(alternate, 'inventory', { s: containerId }, FC_RESEARCH_PROBE_TIMEOUT_MS);
+        }
+        var table = doc.querySelector('#table-inventory');
+        if (!table || !table.querySelector('#inventory-container') || !table.querySelector('#inventory-quantity') ||
+                !table.tBodies.length) return false;
+        var token = doc.querySelector('.pagination-token');
+        if (token) {
+            var value = trimText(token.value || token.textContent);
+            if (value && value !== 'true') return false;
+        }
+        var rows = table.querySelectorAll('tbody tr');
+        return !rows.length || (rows.length === 1 && rows[0].cells.length === 1 &&
+            rows[0].cells[0].classList.contains('dataTables_empty'));
+    }
+
     function requestFreshContainerAge(containerId, entryId) {
-        var url = INVENTORY_API_ORIGIN + '/searchByContainer/' +
-            encodeURIComponent(INVENTORY_WAREHOUSE_ID) + '/' + encodeURIComponent(containerId) +
-            '?aft_age_request=' + now();
         var entry = findScanHistoryEntry(entryId);
         var state = inventoryAgeRequestStates[entryId];
         var completed = false;
-
-        function complete(status, ageText, ageMilliseconds, totalQuantity) {
-            if (completed) {
-                return;
-            }
-            completed = true;
-            delete inventoryAgeRequestStates[entryId];
-            updateScanHistoryEntry(entryId, status, ageText, ageMilliseconds, totalQuantity);
-        }
-
-        function fail() {
-            complete('error', INVENTORY_READ_ERROR_TEXT, null, null);
-        }
-
         if (!entry || entry.status !== 'loading') {
             delete inventoryAgeRequestStates[entryId];
             return;
         }
-        if (state && state.active) {
-            return;
-        }
-        if (!state) {
-            state = { active: false };
-            inventoryAgeRequestStates[entryId] = state;
+        if (state && (state.active || state.waitingForMove)) return;
+
+        function complete(status, ageText, age, quantity) {
+            if (completed) return;
+            completed = true;
+            delete inventoryAgeRequestStates[entryId];
+            if (findScanHistoryEntry(entryId)?.status === 'loading') {
+                updateScanHistoryEntry(entryId, status, ageText, age, quantity);
+            }
         }
 
         if (typeof GM_xmlhttpRequest !== 'function') {
-            fail();
+            complete('error', INVENTORY_READ_ERROR_TEXT, null, null);
             return;
         }
+        inventoryAgeRequestStates[entryId] = { active: true };
+        var firstOrigin = getSelectedPeculiarOrigin();
+        var knownQuantity = null;
+        var path = '/searchByContainer/' + encodeURIComponent(INVENTORY_WAREHOUSE_ID) + '/' +
+            encodeURIComponent(containerId) + '?aft_age_request=' + now();
 
-        state.active = true;
-        GM_xmlhttpRequest({
-            method: 'GET',
-            url: url,
-            headers: {
-                'Accept': 'application/json',
-                'Cache-Control': 'no-cache',
-                'Pragma': 'no-cache'
-            },
-            responseType: 'json',
-            timeout: INVENTORY_REQUEST_TIMEOUT_MS,
-            anonymous: false,
-            onload: function (response) {
-                var data;
-                var record;
+        function readDetails(origin) {
+            return new Promise(function (resolve) {
                 try {
-                    if (!response || response.status < 200 || response.status >= 300) {
-                        fail();
-                        return;
-                    }
-                    data = parseInventoryResponse(response);
-                    if (!data || typeof data.present !== 'boolean') {
-                        fail();
-                        return;
-                    }
-                    if (!data.present || !data.containerRecord) {
-                        complete('missing', EMPTY_CONTAINER_TEXT);
-                        return;
-                    }
-                    record = data.containerRecord;
-                    var rawAge = record.oldestInventoryAgeMills;
-                    if (rawAge === null || rawAge === undefined ||
-                            (typeof rawAge === 'string' && !rawAge.trim()) ||
-                            !isFinite(Number(rawAge)) || Number(rawAge) < 0) {
-                        complete('missing', EMPTY_CONTAINER_TEXT, null, record.totalQuantity);
-                        return;
-                    }
-                    complete(
-                        'ready',
-                        formatContainerAge(rawAge),
-                        Number(rawAge),
-                        record.totalQuantity
-                    );
-                } catch (e) {
-                    fail();
+                    GM_xmlhttpRequest({
+                        method: 'GET', url: origin + path, responseType: 'json', anonymous: false,
+                        headers: { Accept: 'application/json', 'Cache-Control': 'no-cache', Pragma: 'no-cache' },
+                        timeout: INVENTORY_REQUEST_TIMEOUT_MS,
+                        onload: function (response) {
+                            try {
+                                if (isPeculiarResponseFrom(response, origin)) {
+                                    var data = parseInventoryResponse(response);
+                                    if (data && typeof data.present === 'boolean') {
+                                        resolve({ record: data.present ? data.containerRecord : null,
+                                            quantity: normalizeTotalQuantity(data.containerRecord && data.containerRecord.totalQuantity) });
+                                        return;
+                                    }
+                                }
+                            } catch (error) {}
+                            resolve(null);
+                        },
+                        onerror: function () { resolve(null); },
+                        ontimeout: function () { resolve(null); },
+                        onabort: function () { resolve(null); }
+                    });
+                } catch (error) {
+                    resolve(null);
                 }
-            },
-            onerror: fail,
-            ontimeout: fail
+            });
+        }
+
+        function startPeculiarLookup(origin) {
+            var resolveDetails;
+            var details = new Promise(function (resolve) { resolveDetails = resolve; });
+            var report = findPeculiarReportedAge(origin, containerId, details.then(function (info) {
+                return info && info.record;
+            }));
+            resolveDetails(readDetails(origin));
+            return { report: report, details: details };
+        }
+
+        async function finishDirectLookup() {
+            var origin = firstOrigin;
+            var info = await readDetails(origin);
+            if (!info && !completed) {
+                origin = getAlternatePeculiarOrigin(firstOrigin);
+                info = await readDetails(origin);
+            }
+            if (completed) return;
+            if (!info) {
+                complete('error', INVENTORY_READ_ERROR_TEXT, null, null);
+                return;
+            }
+            rememberPeculiarOrigin(firstOrigin, origin);
+            var rawAge = info.record && info.record.oldestInventoryAgeMills;
+            if (rawAge === null || rawAge === undefined ||
+                    (typeof rawAge === 'string' && !rawAge.trim()) ||
+                    !isFinite(Number(rawAge)) || Number(rawAge) < 0) {
+                complete('missing', EMPTY_CONTAINER_TEXT, null, info.quantity);
+                return;
+            }
+            complete('ready', formatContainerAge(Number(rawAge)), Number(rawAge), info.quantity);
+        }
+
+        async function readPeculiar(origin, lookup) {
+            var outcomes = await Promise.allSettled([lookup.report, lookup.details]);
+            var info = outcomes[1].value;
+            if (info && info.quantity !== null) knownQuantity = info.quantity;
+            if (outcomes[0].status === 'rejected') throw outcomes[0].reason;
+            rememberPeculiarOrigin(firstOrigin, origin);
+            return outcomes[0].value;
+        }
+
+        async function finishLookup() {
+            var lookup = startPeculiarLookup(firstOrigin);
+            var peculiar = readPeculiar(firstOrigin, lookup).catch(function (error) {
+                if (error && error.name === 'PeculiarReportIncomplete') return null;
+                var alternate = getAlternatePeculiarOrigin(firstOrigin);
+                return readPeculiar(alternate, startPeculiarLookup(alternate)).catch(function () { return null; });
+            });
+            var research = requestResearchContainerAge(containerId, lookup.details.then(function (info) {
+                return info && info.record;
+            })).catch(function () { return null; });
+            var report = await peculiar;
+            var result = null;
+            if (report !== null) {
+                if (Number.isFinite(report.updatedAt) && report.updatedAt <= now()) {
+                    result = await research;
+                    if (result && result.age !== null && Number.isFinite(result.ageSince) &&
+                            result.ageSince > report.updatedAt) {
+                        complete('ready', formatContainerAge(result.age), result.age, result.quantity);
+                        return;
+                    }
+                }
+                var correctedAge = report.age + 60 * 60 * 1000;
+                complete('ready', formatContainerAge(correctedAge), correctedAge, knownQuantity);
+                return;
+            }
+            result = await research;
+            if ((result && result.quantity === 0) || (!result && knownQuantity === 0)) {
+                complete('missing', EMPTY_CONTAINER_TEXT, null, 0);
+            } else if (result && result.age !== null) {
+                complete('ready', formatContainerAge(result.age), result.age,
+                    knownQuantity > 0 ? knownQuantity : result.quantity);
+            } else {
+                complete('error', INVENTORY_READ_ERROR_TEXT, null, knownQuantity);
+            }
+        }
+
+        if (!isAdvancedAgeLookupEnabled()) {
+            finishDirectLookup().catch(function () {
+                complete('error', INVENTORY_READ_ERROR_TEXT, null, null);
+            });
+            requestResearchEmptyInventory(containerId).then(function (empty) {
+                if (empty) complete('missing', EMPTY_CONTAINER_TEXT, null, 0);
+            }).catch(function () {});
+            return;
+        }
+        finishLookup().catch(function () {
+            complete('error', INVENTORY_READ_ERROR_TEXT, null, knownQuantity);
         });
     }
 
-    function addContainerAgeEntry(buttonId, dropZoneText, dropZoneLabel, containerId) {
+    function addContainerAgeEntry(buttonId, dropZoneText, dropZoneLabel, containerId, waitForMove) {
         var scannedAt = now();
         var entryId = 'scan_' + scannedAt + '_' + (++scanHistoryEntrySequence);
         var normalizedContainerId = trimText(containerId);
@@ -3657,10 +4440,22 @@
             ageText: '\u0141adowanie...',
             totalQuantity: null
         });
-        requestFreshContainerAge(containerId, entryId);
+        if (waitForMove) inventoryAgeRequestStates[entryId] = { waitingForMove: true };
+        else requestFreshContainerAge(containerId, entryId);
         saveScanHistory();
         renderSingleScanHistoryEntry(entryId, true);
         return entryId;
+    }
+
+    async function finishAftContainerAge(job, dispatchedAt) {
+        var state = inventoryAgeRequestStates[job.entryId];
+        if (!state || !state.waitingForMove || state.finishing) return;
+        state.finishing = true;
+        for (var attempt = 0; dispatchedAt && attempt < 30 && isAftInputDisabled(); attempt++) {
+            await new Promise(function (resolve) { window.setTimeout(resolve, 100); });
+        }
+        delete inventoryAgeRequestStates[job.entryId];
+        requestFreshContainerAge(job.containerId, job.entryId);
     }
 
     function getQueuedContainerCaptureSignature(buttonId, containerId) {
@@ -3694,6 +4489,7 @@
             window.clearTimeout(containerScanQueueTimer);
             containerScanQueueTimer = null;
         }
+        containerScanQueue.forEach(function (job) { finishAftContainerAge(job, 0); });
         containerScanQueue = [];
         containerScanQueueActiveJob = null;
         containerScanQueueSawBusy = false;
@@ -3773,7 +4569,7 @@
             if (!busy && isActiveAftStep(AFT_STEP_CONTAINER) &&
                     (containerScanQueueSawBusy ||
                     now() - containerScanQueueDispatchStartedAt >= CONTAINER_SCAN_QUEUE_SETTLE_MS)) {
-                containerScanQueue.shift();
+                finishAftContainerAge(containerScanQueue.shift(), containerScanQueueDispatchStartedAt);
                 containerScanQueueActiveJob = null;
                 containerScanQueueSawBusy = false;
                 scheduleAftContainerScanQueue(0);
@@ -3819,7 +4615,8 @@
             activeAgeButtonId,
             activeAgeDropZoneText,
             activeAgeDropZoneLabel,
-            normalizedContainerId
+            normalizedContainerId,
+            true
         );
         containerScanQueue.push({
             containerId: normalizedContainerId,
@@ -3870,7 +4667,8 @@
         }
 
         lastAgeScanSignature = activeAgeButtonId + '|' + containerId;
-        addContainerAgeEntry(activeAgeButtonId, activeAgeDropZoneText, activeAgeDropZoneLabel, containerId);
+        return { containerId: containerId,
+            entryId: addContainerAgeEntry(activeAgeButtonId, activeAgeDropZoneText, activeAgeDropZoneLabel, containerId, true) };
     }
 
     function installAftContainerScanHook() {
@@ -3891,6 +4689,7 @@
                 var activeStepId = getActiveAftStepId();
                 var expectedDestination = activeStepId === AFT_STEP_DESTINATION ? trimText(barcode) : '';
                 var result;
+                var ageJob;
                 if (activeStepId === AFT_STEP_CONTAINER && !containerScanQueueDispatching &&
                         !isVisible(getCachedElement('diversion-with-back')) &&
                         (this.isInputDisabled || containerScanQueueActiveJob || containerScanQueue.length)) {
@@ -3899,12 +4698,19 @@
                     }
                 }
                 if (!containerScanQueueDispatching) {
-                    captureAftContainerScan(barcode, this);
+                    ageJob = captureAftContainerScan(barcode, this);
                 }
                 if (expectedDestination) {
                     activateAgeDropZoneForScanText(expectedDestination);
                 }
-                result = originalHandleScan.apply(this, arguments);
+                var dispatchedAt = now();
+                try {
+                    result = originalHandleScan.apply(this, arguments);
+                } catch (error) {
+                    if (ageJob) finishAftContainerAge(ageJob, 0);
+                    throw error;
+                }
+                if (ageJob) finishAftContainerAge(ageJob, dispatchedAt);
                 if (expectedDestination) {
                     syncAgeDropZoneFromAftSession(expectedDestination);
                     window.setTimeout(function () {
@@ -4958,7 +5764,9 @@
         var fullscreenBtn = makeButton('', 'Otw\u00f3rz histori\u0119 pe\u0142noekranow\u0105', toggleScanHistoryFullscreen);
         var filterBtn = makeButton('', 'Filtruj histori\u0119 skanowania', toggleScanHistoryFilterPanel);
         var exportBtn = makeButton('', 'Eksportuj histori\u0119 skanowania do Excela', exportScanHistoryXlsx);
-        var clearBtn = makeButton('', 'Wyczy\u015b\u0107 zapisan\u0105 histori\u0119 skanowania', clearScanHistory);
+        var clearBtn = makeButton('', 'Wyczy\u015b\u0107 zapisan\u0105 histori\u0119 skanowania', function () {
+            confirmClearScanHistory(clearBtn);
+        });
         var list = document.createElement('div');
         var resizeHandle = document.createElement('div');
 
@@ -5426,9 +6234,11 @@
             event.stopImmediatePropagation();
             var copied = false;
             try {
+                recordDropzonerClipboardCall('history-copy-command');
                 copied = document.execCommand('copy');
             } catch (e) {}
             if (!copied && typeof GM_setClipboard === 'function') {
+                recordDropzonerClipboardCall('history-copy-fallback');
                 GM_setClipboard(historyClipboardText(rows), 'text');
             }
         }, true);
@@ -5436,6 +6246,7 @@
             if (!event.clipboardData || isEditableHotkeyTarget(event.target)) return;
             var rows = getScanHistorySelectionTable();
             if (!rows) return;
+            recordDropzonerClipboardCall('history-copy-event');
             event.clipboardData.setData('text/plain', historyClipboardText(rows));
             event.clipboardData.setData('text/html', historyClipboardHtml(rows));
             event.preventDefault();
@@ -5830,11 +6641,7 @@
         }, 760);
     }
 
-    function applyDropZoneRowLength(row, scanBtn, labelText) {
-        var labelLength = trimText(labelText).length;
-        var labelWidth = Math.max(88, Math.min(420, 18 + Math.ceil(labelLength * 8.4)));
-        var desiredWidth = labelWidth + 136;
-
+    function applyDropZoneRowLength(row, scanBtn) {
         if (!row) {
             return;
         }
@@ -5845,7 +6652,6 @@
         row.style.maxWidth = '100%';
         row.style.justifySelf = 'stretch';
         row.style.gridColumn = 'auto';
-        row.setAttribute('data-aft-desired-width', String(Math.max(260, Math.min(520, desiredWidth))));
 
         if (scanBtn) {
             scanBtn.style.flex = '1 1 0';
@@ -9881,6 +10687,9 @@ html.aft-auto-dropzone-dark.aft-compact-move-layout #aft-scan-buttons-panel .aft
   border-color: #E07B5B !important;
   box-shadow: 0 0 0 2px rgba(224,123,91,0.20) !important;
 }
+html.aft-compact-move-layout #aft-scan-buttons-panel .aft-scan-button-row.aft-scan-button-loading {
+  border-style: dashed !important;
+}
 html.aft-compact-move-layout #aft-scan-buttons-panel #aft-scan-new-dropzone-header,
 html.aft-compact-move-layout #aft-scan-buttons-panel #aft-scan-new-dropzone-header:hover {
   background: linear-gradient(180deg, #E78667 0%, #C5664C 100%) !important;
@@ -10329,6 +11138,7 @@ html.aft-auto-dropzone-dark.aft-compact-move-layout #aft-profile-loading-overlay
             actionList.insertBefore(workflowItem, actionList.children[1] || null);
         }
         ensureWindowFocusIndicatorMenuControl(actionList);
+        ensureAgeLookupModeMenuControl(actionList);
         ensureAgeAlarmVolumeMenuControl(actionList);
         ensureGroupUndoRedoMenuControl(actionList);
     }
@@ -10374,6 +11184,37 @@ html.aft-auto-dropzone-dark.aft-compact-move-layout #aft-profile-loading-overlay
         }
         actionList.appendChild(control);
         updateWindowFocusIndicatorMenuControl(isWindowFocusIndicatorEnabled());
+    }
+
+    function ensureAgeLookupModeMenuControl(actionList) {
+        var control = getCachedElement('aft-age-lookup-mode-control');
+        var checkbox;
+        var label;
+        if (!actionList) return;
+        if (!control) {
+            control = document.createElement('label');
+            control.id = 'aft-age-lookup-mode-control';
+            control.className = 'aft-compact-window-focus-control';
+            label = document.createElement('span');
+            label.className = 'aft-compact-window-focus-label';
+            checkbox = document.createElement('input');
+            checkbox.id = 'aft-age-lookup-mode-toggle';
+            checkbox.className = 'aft-compact-window-focus-checkbox';
+            checkbox.type = 'checkbox';
+            checkbox.setAttribute('aria-label', 'Nowa metoda odczytu wieku');
+            checkbox.addEventListener('change', function () {
+                storageSet(STORAGE_KEY_ADVANCED_AGE_LOOKUP, checkbox.checked ? '1' : '0');
+                label.textContent = checkbox.checked ? 'Odczyt wieku: nowy' : 'Odczyt wieku: stary';
+            });
+            control.appendChild(checkbox);
+            control.appendChild(label);
+            cachedElements[control.id] = control;
+        }
+        checkbox = control.children[0];
+        label = control.children[1];
+        checkbox.checked = isAdvancedAgeLookupEnabled();
+        label.textContent = checkbox.checked ? 'Odczyt wieku: nowy' : 'Odczyt wieku: stary';
+        actionList.appendChild(control);
     }
 
     function updateAgeAlarmVolumeMenuControl(value) {
@@ -11737,126 +12578,15 @@ html.aft-auto-dropzone-dark.aft-compact-move-layout #aft-profile-loading-overlay
         return false;
     }
 
-    function buildBalancedDropZoneRows(desiredWidths, rowCount, containerWidth) {
-        var gap = 10;
-        var count = desiredWidths ? desiredWidths.length : 0;
-        var baseSize;
-        var extraRows;
-        var prefixWidths = [0];
-        var memo = {};
-        var i;
-
-        if (!count || rowCount < 1 || rowCount > count) {
-            return null;
-        }
-
-        baseSize = Math.floor(count / rowCount);
-        extraRows = count % rowCount;
-
-        for (i = 0; i < count; i++) {
-            prefixWidths.push(prefixWidths[i] + desiredWidths[i]);
-        }
-
-        function solve(rowIndex, itemIndex, extrasLeft) {
-            var rowsLeft = rowCount - rowIndex;
-            var key = rowIndex + ':' + itemIndex + ':' + extrasLeft;
-            var sizes = [];
-            var size;
-            var requiredWidth;
-            var overflow;
-            var next;
-            var candidate;
-            var best = null;
-            var s;
-
-            if (!rowsLeft) {
-                return itemIndex === count ? { rows: [], maxOverflow: 0 } : null;
-            }
-            if (memo.hasOwnProperty(key)) {
-                return memo[key];
-            }
-
-            if (extrasLeft > 0) {
-                sizes.push(baseSize + 1);
-            }
-            if (rowsLeft > extrasLeft) {
-                sizes.push(baseSize);
-            }
-
-            for (s = 0; s < sizes.length; s++) {
-                size = sizes[s];
-                if (size < 1 || itemIndex + size > count) {
-                    continue;
-                }
-
-                next = solve(rowIndex + 1, itemIndex + size, extrasLeft - (size > baseSize ? 1 : 0));
-                if (!next) {
-                    continue;
-                }
-
-                requiredWidth = prefixWidths[itemIndex + size] - prefixWidths[itemIndex] + (gap * (size - 1));
-                overflow = Math.max(0, requiredWidth - containerWidth);
-                candidate = {
-                    rows: [{ start: itemIndex, end: itemIndex + size }].concat(next.rows),
-                    maxOverflow: Math.max(overflow, next.maxOverflow)
-                };
-
-                if (!best || candidate.maxOverflow < best.maxOverflow - 0.01) {
-                    best = candidate;
-                }
-            }
-
-            memo[key] = best;
-            return best;
-        }
-
-        return solve(0, 0, extraRows);
-    }
-
-    function chooseBalancedDropZoneRows(desiredWidths, containerWidth) {
-        var gap = 10;
-        var minimumWidth = 260;
-        var count = desiredWidths ? desiredWidths.length : 0;
-        var maxItemsPerRow;
-        var minimumRows;
-        var fallback = null;
-        var candidate;
-        var rowCount;
-
-        if (!count) {
-            return [];
-        }
-
-        maxItemsPerRow = Math.max(1, Math.min(count, Math.floor((containerWidth + gap) / (minimumWidth + gap))));
-        minimumRows = Math.max(1, Math.ceil(count / maxItemsPerRow));
-
-        for (rowCount = minimumRows; rowCount <= count; rowCount++) {
-            candidate = buildBalancedDropZoneRows(desiredWidths, rowCount, containerWidth);
-            if (!candidate) {
-                continue;
-            }
-            fallback = candidate;
-            if (candidate.maxOverflow <= 0.5) {
-                return candidate.rows;
-            }
-        }
-
-        return fallback ? fallback.rows : [];
-    }
-
     function updateDropZoneGridLayouts() {
         var containers;
         var container;
         var rows;
         var width;
         var columns;
-        var desiredWidths;
-        var desiredWidth;
-        var balancedRows;
-        var balancedRow;
-        var itemIndex;
-        var itemCount;
-        var missingSlots;
+        var remainder;
+        var lastRowStart;
+        var offset;
         var span;
         var i;
         var r;
@@ -11897,17 +12627,9 @@ html.aft-auto-dropzone-dark.aft-compact-move-layout #aft-profile-loading-overlay
 
             width = getContainerContentWidth(container);
 
-            desiredWidths = [];
-            for (r = 0; rows && r < rows.length; r++) {
-                desiredWidth = parseInt(rows[r].getAttribute('data-aft-desired-width') || '260', 10);
-                desiredWidths.push(Math.max(260, Math.min(520, desiredWidth || 260)));
-            }
-
-            balancedRows = chooseBalancedDropZoneRows(desiredWidths, width);
-            columns = 1;
-            for (r = 0; r < balancedRows.length; r++) {
-                columns = Math.max(columns, balancedRows[r].end - balancedRows[r].start);
-            }
+            columns = Math.max(1, Math.min(rows.length, Math.floor((width + 10) / 270)));
+            remainder = rows.length % columns;
+            lastRowStart = rows.length - remainder;
 
             container.style.display = 'grid';
             container.style.flexWrap = '';
@@ -11916,21 +12638,18 @@ html.aft-auto-dropzone-dark.aft-compact-move-layout #aft-profile-loading-overlay
             container.style.alignItems = 'stretch';
             container.style.justifyItems = 'stretch';
 
-            for (r = 0; r < balancedRows.length; r++) {
-                balancedRow = balancedRows[r];
-                itemCount = balancedRow.end - balancedRow.start;
-                missingSlots = Math.max(0, columns - itemCount);
-                for (itemIndex = balancedRow.start; itemIndex < balancedRow.end; itemIndex++) {
-                    span = 1;
-                    if (itemIndex === balancedRow.end - 1) {
-                        span += missingSlots;
-                    }
-                    rows[itemIndex].style.gridColumn = 'span ' + span;
-                    rows[itemIndex].style.flex = 'none';
-                    rows[itemIndex].style.width = 'auto';
-                    rows[itemIndex].style.minWidth = '0';
-                    rows[itemIndex].style.maxWidth = 'none';
+            for (r = 0; r < rows.length; r++) {
+                span = 1;
+                if (remainder && r >= lastRowStart) {
+                    offset = r - lastRowStart;
+                    span = Math.floor(columns / remainder);
+                    if (offset >= remainder - columns % remainder) span++;
                 }
+                rows[r].style.gridColumn = 'span ' + span;
+                rows[r].style.flex = 'none';
+                rows[r].style.width = 'auto';
+                rows[r].style.minWidth = '0';
+                rows[r].style.maxWidth = 'none';
             }
         }
     }
@@ -12752,6 +13471,7 @@ html.aft-auto-dropzone-dark.aft-compact-move-layout #aft-profile-loading-overlay
             return;
         }
 
+        body.setAttribute('data-group-collapsed', String(collapsed));
         body.style.overflow = 'hidden';
         body.style.willChange = 'max-height, opacity, padding';
         body.style.transition = 'max-height ' + UI_ANIMATION_MS + 'ms ' + UI_ANIMATION_EASING + ', opacity 240ms ease, padding 260ms ease';
@@ -13168,8 +13888,7 @@ html.aft-auto-dropzone-dark.aft-compact-move-layout #aft-profile-loading-overlay
 
                 var scanBtn = makeButton(buttonLabel, 'Skanuj: ' + scanText, function () {
                     animateDropZoneButtonClick(row);
-                    activateAgeDropZone(item.id, scanText, buttonLabel);
-                    submitScanSilently(scanText);
+                    selectAftDropZone(item.id, scanText, buttonLabel);
                 });
                 scanBtn.draggable = true;
                 scanBtn.style.flex = '1';
@@ -13199,7 +13918,7 @@ html.aft-auto-dropzone-dark.aft-compact-move-layout #aft-profile-loading-overlay
                 delBtn.style.color = '#b45a5a';
                 dragHandle.style.display = 'none';
                 styleDropZoneRow(row, null, scanBtn, editBtn, matrixBtn, delBtn, true);
-                applyDropZoneRowLength(row, scanBtn, buttonLabel);
+                applyDropZoneRowLength(row, scanBtn);
 
                 row.appendChild(scanBtn);
                 row.appendChild(createDropZoneActionArea(row, [matrixBtn, editBtn, delBtn]));
@@ -13321,6 +14040,7 @@ html.aft-auto-dropzone-dark.aft-compact-move-layout #aft-profile-loading-overlay
                 var body = document.createElement('div');
                 body.className = 'aft-scan-group-body';
                 body.setAttribute('data-group-body-id', group.id);
+                body.setAttribute('data-group-collapsed', String(!!group.collapsed));
                 body.style.overflow = 'hidden';
                 body.style.transition = 'max-height ' + UI_ANIMATION_MS + 'ms ' + UI_ANIMATION_EASING + ', opacity 240ms ease, padding 260ms ease';
                 body.style.maxHeight = group.collapsed ? '0px' : 'none';
@@ -13400,8 +14120,7 @@ html.aft-auto-dropzone-dark.aft-compact-move-layout #aft-profile-loading-overlay
 
                         var scanBtn = makeButton(buttonLabel, 'Skanuj: ' + scanText, function () {
                             animateDropZoneButtonClick(row);
-                            activateAgeDropZone(item.id, scanText, buttonLabel);
-                            submitScanSilently(scanText);
+                            selectAftDropZone(item.id, scanText, buttonLabel);
                         });
                         scanBtn.draggable = true;
                         scanBtn.style.flex = '1';
@@ -13431,7 +14150,7 @@ html.aft-auto-dropzone-dark.aft-compact-move-layout #aft-profile-loading-overlay
                         delBtn.style.color = '#b45a5a';
                         dragHandle.style.display = 'none';
                         styleDropZoneRow(row, null, scanBtn, editBtn, matrixBtn, delBtn, false);
-                        applyDropZoneRowLength(row, scanBtn, buttonLabel);
+                        applyDropZoneRowLength(row, scanBtn);
 
                         row.appendChild(scanBtn);
                         row.appendChild(createDropZoneActionArea(row, [matrixBtn, editBtn, delBtn]));
@@ -14376,6 +15095,8 @@ html.aft-auto-dropzone-dark.aft-compact-move-layout #aft-profile-loading-overlay
     function resetAftPageFromPanel() {
         dropZoneScanSequence++;
         dropZoneSequenceActive = false;
+        clearQueuedDropZoneSelection();
+        updateActiveAgeDropZoneRows();
         suppressLatestAgeDisplay = true;
         updateLatestAgeOverlayPosition();
         clearAftMoveSessionValues();
@@ -15277,6 +15998,74 @@ html.aft-auto-dropzone-dark.aft-compact-move-layout #aft-profile-loading-overlay
         }
     }
 
+    function navigateVisibleAftDropZone(event, key) {
+        if (event.shiftKey || (!dropZoneSequenceActive && !queuedDropZoneSelection &&
+                (!isActiveAftStep(AFT_STEP_CONTAINER) || isAftInputDisabled())) ||
+                hasBlockingAftModal() || getCachedElement('aft-script-dialog-overlay') ||
+                containerScanQueueActiveJob || containerScanQueue.length || scanHistoryFullscreen) {
+            return false;
+        }
+        if (event.target && event.target.closest &&
+                event.target.closest('a, [role="tab"], button:not(.aft-scan-dropzone-main-button)')) return false;
+        var panel = getCachedElement('aft-scan-buttons-panel');
+        if (!panel) return false;
+        var allButtons = Array.from(panel.querySelectorAll('.aft-scan-dropzone-main-button'));
+        var buttons = allButtons.flatMap(function (button, index) {
+            if (button.disabled || !isVisible(button) ||
+                    button.closest('.aft-scan-group-body[data-group-collapsed="true"]')) return [];
+            var rect = button.getBoundingClientRect();
+            if (!rect.width || !rect.height) return [];
+            return [{ button: button, id: button.closest('[data-button-id]').getAttribute('data-button-id'), index: index,
+                left: rect.left, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, height: rect.height }];
+        }).sort(function (a, b) {
+            return a.y - b.y || a.left - b.left;
+        });
+        if (!buttons.length) return false;
+        var rows = [];
+        buttons.forEach(function (entry) {
+            var row = rows[rows.length - 1];
+            if (!row || entry.y - row[0].y >= Math.min(entry.height, row[0].height) / 2) {
+                rows.push([entry]);
+            } else {
+                row.push(entry);
+            }
+        });
+        rows.forEach(function (row) {
+            row.sort(function (a, b) { return a.left - b.left || a.y - b.y; });
+        });
+        var ordered = rows.flat();
+        var currentId = queuedDropZoneSelection ? queuedDropZoneSelection.id : activeAgeButtonId;
+        var current = ordered.find(function (entry) { return entry.id === currentId; });
+        var next = ordered[0];
+        if (current && key === 'Tab') {
+            next = ordered[(ordered.indexOf(current) + 1) % ordered.length];
+            if (next === current) return false;
+        } else if (current) {
+            if (key === 'ArrowLeft' || key === 'ArrowRight') {
+                next = ordered[ordered.indexOf(current) + (key === 'ArrowLeft' ? -1 : 1)];
+            } else {
+                var rowIndex = rows.findIndex(function (row) { return row.includes(current); });
+                var adjacent = rows[rowIndex + (key === 'ArrowUp' ? -1 : 1)];
+                next = adjacent && adjacent.reduce(function (closest, entry) {
+                    return Math.abs(entry.x - current.x) < Math.abs(closest.x - current.x) ? entry : closest;
+                });
+            }
+        } else if (currentId) {
+            var hiddenIndex = allButtons.findIndex(function (button) {
+                return button.closest('[data-button-id]').getAttribute('data-button-id') === currentId;
+            });
+            if (hiddenIndex >= 0) {
+                var reverse = key === 'ArrowUp' || key === 'ArrowLeft';
+                var nearby = reverse ? ordered.slice().reverse() : ordered;
+                next = nearby.find(function (entry) {
+                    return reverse ? entry.index < hiddenIndex : entry.index > hiddenIndex;
+                }) || (key === 'Tab' ? ordered[0] : null);
+            }
+        }
+        if (next) next.button.click();
+        return true;
+    }
+
     function installPhysicalScannerInput() {
         var buffer = '';
         var idleTimer = null;
@@ -15313,6 +16102,13 @@ html.aft-auto-dropzone-dark.aft-compact-move-layout #aft-profile-loading-overlay
             if (!event || event.ctrlKey || event.altKey || event.metaKey || event.repeat || isEditableHotkeyTarget(event.target)) {
                 return;
             }
+            var key = event.key === 'Tab' || event.code === 'Tab' ? 'Tab' : event.key;
+            if (!buffer && /^(Tab|ArrowLeft|ArrowRight|ArrowUp|ArrowDown)$/.test(key) &&
+                    navigateVisibleAftDropZone(event, key)) {
+                consumePhysicalScannerEvent(event);
+                if (key === 'Tab') suppressTerminatorUntil = now() + 300;
+                return;
+            }
             if (isPhysicalScannerTerminator(event)) {
                 if (!buffer) {
                     return;
@@ -15321,6 +16117,13 @@ html.aft-auto-dropzone-dark.aft-compact-move-layout #aft-profile-loading-overlay
                 suppressTerminatorUntil = now() + 300;
                 value = buffer;
                 clearBuffer();
+                if (dropZoneSequenceActive || queuedDropZoneSelection) {
+                    if (!getCachedElement('aft-script-dialog-overlay')) {
+                        showTimedAftNoticeDialog('Zmiana Drop-Zone',
+                            'Poczekaj na za\u0142adowanie miejsca i zeskanuj kontener ponownie.', 1800);
+                    }
+                    return;
+                }
                 if (isActiveAftStep(AFT_STEP_CONTAINER)) {
                     if (!enqueueAftContainerScan(value) && !isAftInputDisabled() && !hasBlockingAftModal()) {
                         scanDirect(value);
@@ -15567,7 +16370,7 @@ html.aft-auto-dropzone-dark.aft-compact-move-layout #aft-profile-loading-overlay
 
     function canOpenDirectScanEntry(stepId) {
         var activeStepId = getActiveAftStepId();
-        if (isAftInputDisabled() || hasBlockingAftModal()) {
+        if (dropZoneSequenceActive || queuedDropZoneSelection || isAftInputDisabled() || hasBlockingAftModal()) {
             return false;
         }
         if (stepId === AFT_STEP_DESTINATION) {
@@ -15872,11 +16675,53 @@ html.aft-auto-dropzone-dark.aft-compact-move-layout #aft-profile-loading-overlay
         }, true);
     }
 
-    function waitForAftStep(stepId, sequenceId, startedAt, callback) {
+    function selectAftDropZone(id, text, label) {
+        if (dropZoneSequenceActive || queuedDropZoneSelection) {
+            queuedDropZoneSelection = { id: id, text: text, label: label, readyAt: now() + 120 };
+            updateActiveAgeDropZoneRows();
+            scheduleQueuedDropZoneSelection();
+            return;
+        }
+        activateAgeDropZone(id, text, label);
+        submitScanSilently(text);
+    }
+
+    function clearQueuedDropZoneSelection() {
+        if (queuedDropZoneTimer !== null) window.clearTimeout(queuedDropZoneTimer);
+        queuedDropZoneTimer = null;
+        queuedDropZoneSelection = null;
+    }
+
+    function scheduleQueuedDropZoneSelection(retryDelay) {
+        if (queuedDropZoneTimer !== null) window.clearTimeout(queuedDropZoneTimer);
+        queuedDropZoneTimer = null;
+        if (!queuedDropZoneSelection || dropZoneSequenceActive) return;
+        queuedDropZoneTimer = window.setTimeout(function () {
+            var selection = queuedDropZoneSelection;
+            var busy = isAftInputDisabled() || hasBlockingAftModal() || containerScanQueueActiveJob || containerScanQueue.length;
+            if (busy && selection && now() - selection.readyAt < DROP_ZONE_SEQUENCE_MAX_WAIT_MS) {
+                scheduleQueuedDropZoneSelection(DROP_ZONE_STEP_WAIT_MS);
+                return;
+            }
+            clearQueuedDropZoneSelection();
+            updateActiveAgeDropZoneRows();
+            if (!selection || busy ||
+                    !scanGroups.some(function (group) {
+                        return group.buttons.some(function (button) {
+                            return button.id === selection.id && trimText(button.text || button.label) === selection.text;
+                        });
+                    })) return;
+            if (activeAgeButtonId === selection.id && canScanAftStep(AFT_STEP_CONTAINER) &&
+                    syncAgeDropZoneFromAftSession(selection.text)) return;
+            selectAftDropZone(selection.id, selection.text, selection.label);
+        }, Math.max(retryDelay || 0, queuedDropZoneSelection.readyAt - now()));
+    }
+
+    function waitForAftStep(stepId, sequenceId, startedAt, callback, isReady) {
         if (sequenceId !== dropZoneScanSequence) {
             return;
         }
-        if (canScanAftStep(stepId)) {
+        if (canScanAftStep(stepId) && (!isReady || isReady())) {
             callback();
             return;
         }
@@ -15885,13 +16730,15 @@ html.aft-auto-dropzone-dark.aft-compact-move-layout #aft-profile-loading-overlay
             return;
         }
         window.setTimeout(function () {
-            waitForAftStep(stepId, sequenceId, startedAt, callback);
+            waitForAftStep(stepId, sequenceId, startedAt, callback, isReady);
         }, DROP_ZONE_STEP_WAIT_MS);
     }
 
     function finishDropZoneSequence(sequenceId) {
         if (sequenceId === dropZoneScanSequence) {
             dropZoneSequenceActive = false;
+            updateActiveAgeDropZoneRows();
+            scheduleQueuedDropZoneSelection();
         }
     }
 
@@ -15902,7 +16749,7 @@ html.aft-auto-dropzone-dark.aft-compact-move-layout #aft-profile-loading-overlay
 
     function autoDefaultSourceScan() {
         var t;
-        if (dropZoneSequenceActive) {
+        if (dropZoneSequenceActive || queuedDropZoneSelection) {
             return;
         }
         if (!canScanAftStep(AFT_STEP_SOURCE)) {
@@ -15919,8 +16766,8 @@ html.aft-auto-dropzone-dark.aft-compact-move-layout #aft-profile-loading-overlay
         var sequenceId = ++dropZoneScanSequence;
         var startedAt = now();
 
-        activateAgeDropZoneForScanText(dropZoneText);
         dropZoneSequenceActive = true;
+        activateAgeDropZoneForScanText(dropZoneText);
         resetAftMoveSessionForDropZone();
 
         waitForAftStep(AFT_STEP_SOURCE, sequenceId, startedAt, function () {
@@ -15928,7 +16775,11 @@ html.aft-auto-dropzone-dark.aft-compact-move-layout #aft-profile-loading-overlay
             waitForAftStep(AFT_STEP_DESTINATION, sequenceId, now(), function () {
                 scanDirect(dropZoneText);
                 queueAftPageFocusRestore();
-                finishDropZoneSequence(sequenceId);
+                waitForAftStep(AFT_STEP_CONTAINER, sequenceId, now(), function () {
+                    finishDropZoneSequence(sequenceId);
+                }, function () {
+                    return syncAgeDropZoneFromAftSession(dropZoneText);
+                });
             });
         });
 
