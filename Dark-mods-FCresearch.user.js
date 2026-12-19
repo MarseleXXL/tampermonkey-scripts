@@ -1,20 +1,22 @@
 // ==UserScript==
 // @name         Dark mods FCresearch
 // @namespace    http://tampermonkey.net/
-// @version      1.06
+// @version      1.07
+// @description  Dark themes and visual enhancements for FCResearch.
 // @author       aolenche
 // @match        https://fcresearch-eu.aka.amazon.com/*
+// @match        https://qifcr.eu.aftx.amazonoperations.app/*
 // @match        http://fcresearch-eu.aka.amazon.com/*
 // @match        https://qi-fcresearch-eu.corp.amazon.com/*
 // @match        http://qi-fcresearch-eu.corp.amazon.com/*
 // @exclude      http://fcresearch-eu.aka.amazon.com/?toteDetails=1
 // @exclude      https://fcresearch-eu.aka.amazon.com/*fcrcost=1*
+// @exclude      https://qifcr.eu.aftx.amazonoperations.app/*fcrcost=1*
 // @icon         https://drive-render.corp.amazon.com/view/aolenche@/Icons/Dark_mods_FCResearch.png
 // @updateURL    https://raw.githubusercontent.com/MarseleXXL/tampermonkey-scripts/main/Dark-mods-FCresearch.user.js
 // @downloadURL  https://raw.githubusercontent.com/MarseleXXL/tampermonkey-scripts/main/Dark-mods-FCresearch.user.js
 // @run-at       document-start
 // @grant        none
-// ==/UserScript==
 // ==/UserScript==
 (function() {
     'use strict';
@@ -2170,24 +2172,66 @@
         td.classList.add(type === 'true' ? 'highlight-true' : 'highlight-false');
     }
 
+    const trueFalseValues = new Map([
+        ['true', 'true'],
+        ['yes', 'true'],
+        ['prawda', 'true'],
+        ['tak', 'true'],
+        ['так', 'true'],
+        ['істина', 'true'],
+        ['false', 'false'],
+        ['no', 'false'],
+        ['fałsz', 'false'],
+        ['falsz', 'false'],
+        ['nie', 'false'],
+        ['ні', 'false'],
+        ['хиба', 'false']
+    ]);
+
+    function getTrueFalseType(value) {
+        const normalized = String(value)
+            .normalize('NFKC')
+            .trim()
+            .toLocaleLowerCase()
+            .replace(/\s+/g, '');
+        return trueFalseValues.get(normalized) || null;
+    }
+
+    const sortableLabelFragments = [
+        'sortable',
+        'sortowaln',
+        'сортуван'
+    ];
+
+    function isSortableLabel(value) {
+        const normalized = String(value)
+            .normalize('NFKC')
+            .trim()
+            .toLocaleLowerCase();
+        return sortableLabelFragments.some(fragment => normalized.includes(fragment));
+    }
+
     function highlightTrueFalse() {
         document.querySelectorAll('table.a-keyvalue, table[class*="keyvalue"]').forEach(table => {
             table.querySelectorAll('tr').forEach(row => {
                 const th = row.querySelector('th');
                 const td = row.querySelector('td');
-                if (th && td) {
-                    const thText = th.textContent.trim().toLowerCase();
-                    const tdText = td.textContent.replace(/\s+/g, '').toLowerCase();
-                    const tdTextClean = tdText.replace(/[^a-z]/g, '');
-                    if (thText.includes('sortowalna') || thText.includes('sortable') || thText.includes('sort')) {
-                        if (tdText === 'true' || tdTextClean === 'true' || tdText === 'prawda' || tdTextClean === 'prawda') {
-                            setTrueFalseHighlight(td, 'true');
-                        } else if (tdText === 'false' || tdTextClean === 'false' || tdText === 'fałsz' || tdTextClean === 'fałsz') {
-                            setTrueFalseHighlight(td, 'false');
-                        } else {
-                            unwrapTrueFalseValue(td);
-                        }
+                if (!th || !td) {
+                    return;
+                }
+
+                if (!isSortableLabel(th.textContent)) {
+                    if (getTrueFalsePill(td)) {
+                        unwrapTrueFalseValue(td);
                     }
+                    return;
+                }
+
+                const type = getTrueFalseType(td.textContent);
+                if (type) {
+                    setTrueFalseHighlight(td, type);
+                } else if (getTrueFalsePill(td)) {
+                    unwrapTrueFalseValue(td);
                 }
             });
         });
